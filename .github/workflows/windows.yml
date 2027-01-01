@@ -244,6 +244,17 @@ jobs:
       - name: Verify installer package
         shell: powershell
         run: ./tests/verify_installer.ps1
+      - name: Provide a stable latest download URL
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $source = "release/FastBopomofo-Setup-$env:RELEASE_VERSION.exe"
+          $target = 'release/FastBopomofo-Setup.exe'
+          Copy-Item -LiteralPath $source -Destination $target
+          $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+          if ($hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { throw 'Installer copy mismatch' }
+          Add-Content -LiteralPath release/SHA256SUMS.txt -Value "$hash  FastBopomofo-Setup.exe" -Encoding ascii
       # Release 頁第一眼就要有 EXE 的直接下載連結。版本號由 ime.json 動態決定。
       # 用 pwsh 寫檔：Windows PowerShell 5.1 的 utf8 會加 BOM。
       - name: Write release notes
@@ -288,4 +299,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/FastBopomofo-Setup-${{ steps.version.outputs.version }}.exe
+            release/FastBopomofo-Setup.exe
             release/SHA256SUMS.txt

@@ -2,25 +2,24 @@
 
 [![Windows checks](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml/badge.svg)](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml)
 
-專為高速打字與微軟新注音直覺手感打造的 Windows 繁體中文注音輸入法，以 PIME 與 libchewing 為基礎，相容 PIME v1.x 與 v2.0.0-beta6。
+專為高速打字與微軟新注音直覺手感打造的 Windows 繁體中文注音輸入法，以 PIME 與 libchewing 為基礎。
 本專案源自 [sakiwatashi/keyinput123](https://github.com/sakiwatashi/keyinput123)（智慧優先注音，MIT License），保留原有完整授權聲明與第三方元件標示（見 `LICENSE` 與 `THIRD_PARTY_NOTICES.txt`）。
 
-**[下載最新正式版](https://github.com/a19901201/FastBopomofo/releases/latest)** · 本倉庫自 `v1.0.0` 起發行。
+**[直接下載最新版安裝程式](https://github.com/a19901201/FastBopomofo/releases/latest/download/FastBopomofo-Setup.exe)** · [更新說明](https://github.com/a19901201/FastBopomofo/releases/latest) · [SHA-256 校驗檔](https://github.com/a19901201/FastBopomofo/releases/latest/download/SHA256SUMS.txt)
 
 ## 下載與安裝
 
-1. 前往 [Releases](https://github.com/a19901201/FastBopomofo/releases) 頁面取得對應版本的
-   安裝程式（發布後會提供 `FastBopomofo-Setup-<版本>.exe` 與用來核對檔案的 `SHA256SUMS.txt`）。
+1. [下載最新版安裝程式](https://github.com/a19901201/FastBopomofo/releases/latest/download/FastBopomofo-Setup.exe)。
 2. 執行安裝程式，允許系統管理員權限。Windows 若跳出 SmartScreen 警告，按
    「其他資訊 → 仍要執行」。
 3. 安裝完成後，請以 `Win+Space` 手動選擇「極速注音」；不會自動設為預設輸入法，
    也不會更動現有語言清單順序。
 
-電腦沒有 PIME 時，安裝程式會一併裝上包內已驗證數位簽章的 PIME 1.3.0；已經有
+電腦沒有 PIME 時，安裝程式會一併裝上包內已驗證數位簽章的 PIME；已經有
 PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」或其他既有輸入法。
 
 **更新**：執行新版安裝程式即可更新本產品，個人學習資料位於 `%APPDATA%\FastBopomofo`；
-不會自動搬移、覆寫或刪除早期 0.9.0 或其他輸入法的既有資料。
+不會自動搬移、覆寫或刪除早期版本或其他輸入法的既有資料。
 
 **移除**：Windows「設定 → 應用程式 → 已安裝的應用程式」解除安裝「極速注音」。
 只移除這個輸入法，不移除共用的 PIME，也不刪除個人學習資料。
@@ -206,7 +205,7 @@ python tools\sync_user_data.py --folder D:\OneDrive\FastBopomofo --dry-run
 啟用輸入法、切換輸入框時不會強制改寫應用程式的 TSF 開關；遊戲、密碼欄位或明確
 停用輸入法的控制項可保持關閉，避免反覆開關造成凍結。
 
-早期 0.9.0 曾與上游共用識別碼與資料。無法判定歸屬時會保留原檔與登錄，不自動搬移
+早期版本曾與上游共用識別碼與資料。無法判定歸屬時會保留原檔與登錄，不自動搬移
 或解除安裝；更新獨立版時，僅會關閉本產品安裝路徑下的舊輔助程式與控制台。
 安裝紀錄位於 `%ProgramData%\FastBopomofo`。
 
@@ -301,7 +300,7 @@ CI 的 `test` 工作跑單元測試、PowerShell 煙霧測試，並在建置 PIM
 
 ```powershell
 .\build_pime_overlay.ps1    # PIME 模組覆蓋層
-.\build_release.ps1         # 正式安裝包（需要 NSIS 3.12）
+.\build_release.ps1         # 正式安裝包（需要 NSIS）
 ```
 
 正式安裝包含解除安裝程式、SHA-256 雜湊及 PIME/libchewing 的第三方授權聲明。
