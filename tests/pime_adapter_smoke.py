@@ -1104,13 +1104,14 @@ def main() -> None:
         assert punctuation_reply["commitString"] == "字典？"
         assert punctuation_service.compositionString == ""
 
-        # Every printable shifted non-letter key now yields its plain ASCII
-        # symbol. The important property is that none of them falls through to
-        # the Bopomofo table: these keys carry Bopomofo when unshifted, so a
-        # gap here would insert ㄝ, ㄡ, ㄥ or ㄤ instead of a symbol. This
-        # harness sends no charCode, which also exercises the layout fallback.
+        # Every printable shifted non-letter key (except Space, which toggles
+        # full-width/half-width mode) yields its plain ASCII symbol in default
+        # half-width mode. The important property is that none of them falls
+        # through to the Bopomofo table: these keys carry Bopomofo when
+        # unshifted, so a gap here would insert ㄝ, ㄡ, ㄥ or ㄤ instead of a
+        # symbol. This harness sends no charCode, which also exercises the
+        # layout fallback.
         expected_shift_symbols = {
-            0x20: " ",
             0x31: "!",
             0x32: "@",
             0x33: "#",
@@ -1963,12 +1964,272 @@ def main() -> None:
         assert shift_reply["return"] is True, shift_reply
         assert shift_reply.get("commitString") == "<", shift_reply
 
-        # Shift+Space no longer emits the first-tone mark; it is an ordinary
-        # space like every other shifted non-letter key.
-        space_reply = modified_key(
-            punctuation_service, 0x20, 2201, shift=True, char_code=ord(" ")
+        # Shift+Space toggles full-width / half-width mode (default half-width).
+        # Exact Microsoft Bopomofo sequence: !@#$%^ <-> ！＠＃＄％︿, where
+        # ︿ is U+FE3F (NOT ＾ U+FF3E).
+        def _key_event(
+            key_code: int,
+            seq: int,
+            *,
+            method: str = "filterKeyDown",
+            char_code: int = 0,
+            ctrl: bool = False,
+            shift: bool = False,
+            alt: bool = False,
+            win: bool = False,
+            caps: bool = False,
+            repeat_count: int = 1,
+            ctrl_code: int = 0x11,
+            alt_code: int = 0x12,
+            win_code: int = 0x5B,
+        ) -> dict:
+            states = [0] * 256
+            states[key_code] = 0x80
+            if ctrl:
+                states[ctrl_code] = 0x80
+            if shift:
+                states[0x10] = 0x80
+            if alt:
+                states[alt_code] = 0x80
+            if win:
+                states[win_code] = 0x80
+            if caps:
+                states[0x14] = 0x01
+            return {
+                "method": method,
+                "seqNum": seq,
+                "charCode": char_code,
+                "keyCode": key_code,
+                "repeatCount": repeat_count,
+                "scanCode": 0,
+                "isExtended": False,
+                "keyStates": states,
+            }
+
+        def _send_via_filter(svc, key_code: int, seq: int, **kwargs):
+            filtered = svc.handleRequest(
+                _key_event(key_code, seq, method="filterKeyDown", **kwargs)
+            )
+            assert filtered["success"], filtered
+            if not filtered["return"]:
+                return False, filtered
+            handled = svc.handleRequest(
+                _key_event(key_code, seq + 1, method="onKeyDown", **kwargs)
+            )
+            assert handled["success"], handled
+            return True, handled
+
+        def _press_shift_space(svc, seq: int, *, release_shift: bool = True, preserved: bool = False):
+            # Shift down
+            svc.handleRequest(_key_event(0x10, seq, method="filterKeyDown", shift=True))
+            # Space down (with Shift held)
+            accepted, reply = _send_via_filter(
+                svc, 0x20, seq + 1, char_code=0x20, shift=True
+            )
+            assert accepted and reply["return"] is True, (accepted, reply)
+            assert not reply.get("commitString"), reply
+            # Space up
+            svc.handleRequest(_key_event(0x20, seq + 3, method="filterKeyUp", shift=True))
+            if release_shift:
+                svc.handleRequest(_key_event(0x10, seq + 4, method="filterKeyUp"))
+                if preserved:
+                    svc.handleRequest(
+                        {
+                            "method": "onPreservedKey",
+                            "seqNum": seq + 5,
+                            "guid": SHIFT_TOGGLE_GUID,
+                        }
+                    )
+            return seq + 6, reply
+
+        width_service = FastBopomofoTextService(DummyClient())
+        width_service.handleRequest(
+            {"method": "onActivate", "seqNum": 2200, "isKeyboardOpen": False}
         )
-        assert space_reply.get("commitString") == " ", space_reply
+        assert width_service.full_width_mode is False
+        assert width_service.english_mode is False
+
+        half_seq = [(0x31, "!"), (0x32, "@"), (0x33, "#"), (0x34, "$"), (0x35, "%"), (0x36, "^")]
+        full_seq = [(0x31, "！"), (0x32, "＠"), (0x33, "＃"), (0x34, "＄"), (0x35, "％"), (0x36, "︿")]
+        assert ord("︿") == 0xFE3F and ord("︿") != 0xFF3E
+
+        # In default half-width mode, shifted non-letter symbols emit ASCII.
+        got_idle_half = ""
+        for idx, (key_code, ch) in enumerate(half_seq):
+            accepted, reply = _send_via_filter(
+                width_service, key_code, 2210 + idx * 2, char_code=ord(ch), shift=True
+            )
+            assert accepted is True, (hex(key_code), ch)
+            got_idle_half += reply.get("commitString", "")
+        assert got_idle_half == "!@#$%^", got_idle_half
+
+        # Toggle to full-width via Shift+Space; Shift release must NOT toggle Chinese/English.
+        w_seq, _ = _press_shift_space(width_service, 2220, release_shift=True, preserved=True)
+        assert width_service.full_width_mode is True
+        assert width_service.english_mode is False
+
+        # Exact full-width sequence with charCode AND without charCode (fallback).
+        got_with_cc = ""
+        got_no_cc = ""
+        for idx, ((key_code, expected), (_, ascii_ch)) in enumerate(zip(full_seq, half_seq)):
+            accepted, reply = _send_via_filter(
+                width_service, key_code, w_seq + idx * 2, char_code=ord(ascii_ch), shift=True
+            )
+            assert accepted is True, (hex(key_code), reply)
+            got_with_cc += reply.get("commitString", "")
+
+            accepted_fb, reply_fb = _send_via_filter(
+                width_service, key_code, w_seq + 20 + idx * 2, char_code=0, shift=True
+            )
+            assert accepted_fb is True, (hex(key_code), reply_fb)
+            got_no_cc += reply_fb.get("commitString", "")
+        assert got_with_cc == "！＠＃＄％︿", [hex(ord(c)) for c in got_with_cc]
+        assert got_no_cc == "！＠＃＄％︿", [hex(ord(c)) for c in got_no_cc]
+        assert ord(got_with_cc[-1]) == 0xFE3F and ord(got_with_cc[-1]) != 0xFF3E
+        w_seq += 40
+
+        # Non-US OEM charCode still wins over US fallback in full-width mode.
+        accepted, non_us_reply = _send_via_filter(
+            width_service, 0x32, w_seq, char_code=ord('"'), shift=True
+        )
+        assert accepted and non_us_reply.get("commitString") == "＂", non_us_reply
+        w_seq += 2
+
+        # Full-width idle Space, unmapped ASCII, and Shift+A-Z.
+        accepted, fw_space = _send_via_filter(width_service, 0x20, w_seq, char_code=0x20)
+        assert accepted and fw_space.get("commitString") == "\u3000", fw_space
+        w_seq += 2
+        accepted, fw_eq = _send_via_filter(width_service, 0xBB, w_seq, char_code=ord("="))
+        assert accepted and fw_eq.get("commitString") == "＝", fw_eq
+        w_seq += 2
+        accepted, fw_a = _send_via_filter(width_service, 0x41, w_seq, shift=True)
+        assert accepted and fw_a.get("commitString") == "Ａ", fw_a
+        w_seq += 2
+        accepted, fw_a_caps = _send_via_filter(width_service, 0x41, w_seq, shift=True, caps=True)
+        assert accepted and fw_a_caps.get("commitString") == "ａ", fw_a_caps
+        w_seq += 2
+
+        # Auto-repeat / holding Shift+Space must NOT toggle repeatedly.
+        width_service.handleRequest(_key_event(0x10, w_seq, method="filterKeyDown", shift=True))
+        accepted, _ = _send_via_filter(width_service, 0x20, w_seq + 1, char_code=0x20, shift=True)
+        assert accepted and width_service.full_width_mode is False
+        # Repeat with repeatCount > 1
+        accepted, _ = _send_via_filter(
+            width_service, 0x20, w_seq + 3, char_code=0x20, shift=True, repeat_count=2
+        )
+        assert accepted and width_service.full_width_mode is False
+        # Repeat with repeatCount == 1 and NO key-up in between
+        accepted, _ = _send_via_filter(
+            width_service, 0x20, w_seq + 5, char_code=0x20, shift=True, repeat_count=1
+        )
+        assert accepted and width_service.full_width_mode is False
+        # Auto-repeated Shift down while Shift is still held must not clear chord guard
+        width_service.handleRequest(
+            _key_event(0x10, w_seq + 7, method="filterKeyDown", shift=True, repeat_count=2)
+        )
+        width_service.handleRequest(_key_event(0x20, w_seq + 8, method="filterKeyUp", shift=True))
+        # Press Space a second time while keeping Shift held -> toggles back to full-width
+        accepted, _ = _send_via_filter(width_service, 0x20, w_seq + 9, char_code=0x20, shift=True)
+        assert accepted and width_service.full_width_mode is True
+        width_service.handleRequest(_key_event(0x20, w_seq + 11, method="filterKeyUp", shift=True))
+        width_service.handleRequest(_key_event(0x10, w_seq + 12, method="filterKeyUp"))
+        width_service.handleRequest(
+            {"method": "onPreservedKey", "seqNum": w_seq + 13, "guid": SHIFT_TOGGLE_GUID}
+        )
+        assert width_service.english_mode is False
+        w_seq += 14
+
+        # Shift released before Space must not toggle Chinese/English either.
+        width_service.handleRequest(_key_event(0x10, w_seq, method="filterKeyDown", shift=True))
+        accepted, _ = _send_via_filter(width_service, 0x20, w_seq + 1, char_code=0x20, shift=True)
+        assert accepted and width_service.full_width_mode is False
+        width_service.handleRequest(_key_event(0x10, w_seq + 3, method="filterKeyUp"))
+        width_service.handleRequest(
+            {"method": "onPreservedKey", "seqNum": w_seq + 4, "guid": SHIFT_TOGGLE_GUID}
+        )
+        assert width_service.english_mode is False
+        width_service.handleRequest(_key_event(0x20, w_seq + 5, method="filterKeyUp"))
+        w_seq += 6
+
+        # Lost Space key-up recovers when another key is pressed.
+        width_service.handleRequest(_key_event(0x10, w_seq, method="filterKeyDown", shift=True))
+        _send_via_filter(width_service, 0x20, w_seq + 1, char_code=0x20, shift=True)
+        assert width_service.full_width_mode is True
+        width_service.handleRequest(_key_event(0x10, w_seq + 3, method="filterKeyUp"))
+        _send_via_filter(width_service, 0x41, w_seq + 4, shift=True)
+        w_seq, _ = _press_shift_space(width_service, w_seq + 6, release_shift=True, preserved=True)
+        assert width_service.full_width_mode is False
+        assert width_service.english_mode is False
+
+        # Back in half-width mode, composing !@#$%^ outputs exact half-width ASCII.
+        got_half = ""
+        for idx, (key_code, ascii_ch) in enumerate(half_seq):
+            type_readings(width_service, ["ㄗˋ"], w_seq + idx * 10)
+            accepted, reply = _send_via_filter(
+                width_service, key_code, w_seq + idx * 10 + 5, char_code=ord(ascii_ch), shift=True
+            )
+            assert accepted is True, (hex(key_code), reply)
+            got_half += reply.get("commitString", "").replace("字", "")
+        assert got_half == "!@#$%^", got_half
+        w_seq += 60
+
+        # Shift+Space preserves composing buffer, unfinished reading, and candidate menu.
+        comp_service = FastBopomofoTextService(DummyClient())
+        comp_service.handleRequest(
+            {"method": "onActivate", "seqNum": 2400, "isKeyboardOpen": False}
+        )
+        type_readings(comp_service, ["ㄗˋ"], 2401)
+        special_key(comp_service, 0x28, 2410)  # open candidate menu
+        assert comp_service.showCandidates is True
+        comp_text_before = comp_service.compositionString
+        _press_shift_space(comp_service, 2411, release_shift=True, preserved=True)
+        assert comp_service.full_width_mode is True
+        assert comp_service.showCandidates is True
+        assert comp_service.compositionString == comp_text_before
+        assert comp_service.english_mode is False
+        # With candidate menu open, Shift+1 emits ！ instead of selecting candidate #1.
+        accepted, bang_reply = _send_via_filter(
+            comp_service, 0x31, 2420, char_code=ord("!"), shift=True
+        )
+        assert accepted and bang_reply.get("commitString", "").endswith("！"), bang_reply
+        # Unfinished preedit is also preserved across Shift+Space.
+        press(comp_service, "a", 2430)  # incomplete ㄇ
+        preedit_before = comp_service.session.preedit
+        assert preedit_before
+        _press_shift_space(comp_service, 2435, release_shift=True, preserved=True)
+        assert comp_service.full_width_mode is False
+        assert comp_service.session.preedit == preedit_before
+        assert comp_service.english_mode is False
+
+        # onDeactivate resets full_width_mode back to default half-width.
+        comp_service.full_width_mode = True
+        comp_service.onDeactivate()
+        assert comp_service.full_width_mode is False
+
+        # Modifier chords involving Shift+Space must never toggle full-width mode.
+        guard_service = FastBopomofoTextService(DummyClient())
+        guard_service.handleRequest(
+            {"method": "onActivate", "seqNum": 2500, "isKeyboardOpen": False}
+        )
+        for label, kc, kwargs in (
+            ("Ctrl+Shift+Space", 0x20, {"ctrl": True, "shift": True, "char_code": 0x20}),
+            ("Alt+Shift+Space", 0x20, {"alt": True, "shift": True, "char_code": 0x20}),
+            ("Win+Shift+Space", 0x20, {"win": True, "shift": True, "char_code": 0x20}),
+            ("RCtrl+Shift+Space", 0x20, {"ctrl": True, "shift": True, "ctrl_code": 0xA3}),
+            ("RAlt+Shift+Space", 0x20, {"alt": True, "shift": True, "alt_code": 0xA5}),
+            ("RWin+Shift+Space", 0x20, {"win": True, "shift": True, "win_code": 0x5C}),
+        ):
+            accepted, f_reply = _send_via_filter(guard_service, kc, 2510, **kwargs)
+            assert accepted is False, (label, f_reply)
+            assert guard_service.full_width_mode is False, label
+
+        # English mode keeps Shift+Space untouched and existing Ctrl+[ shortcut working.
+        eng_guard = FastBopomofoTextService(DummyClient())
+        eng_guard.english_mode = True
+        accepted, eng_ss = _send_via_filter(eng_guard, 0x20, 2520, shift=True, char_code=0x20)
+        assert accepted is False and eng_guard.full_width_mode is False, eng_ss
+        accepted, eng_lb = _send_via_filter(eng_guard, 0xDB, 2522, ctrl=True)
+        assert accepted and eng_lb.get("commitString") == "「", eng_lb
 
         # Shift+A-Z is a separate protected interaction and must be untouched.
         letter_reply = modified_key(punctuation_service, 0x41, 2202, shift=True)

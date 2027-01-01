@@ -236,7 +236,7 @@ try {
 
     $overlayModule = Join-Path $PayloadRoot "overlay\python\input_methods\$moduleName"
     $imeJsonPath = Join-Path $overlayModule "ime.json"
-    $pimeInstaller = Join-Path $PayloadRoot "PIME-1.3.0-stable-setup.exe"
+    $pimeInstaller = Join-Path $PayloadRoot "PIME-2.0.0-beta6-setup.exe"
     if (-not (Test-Path -LiteralPath $imeJsonPath -PathType Leaf)) {
         throw "The input-method payload is missing."
     }

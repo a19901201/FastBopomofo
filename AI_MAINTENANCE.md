@@ -283,10 +283,8 @@ it and the local reads as `$null`. Static check lives in
 - Tapping Shift toggles persistent Chinese/English mode.
 - Holding Shift and pressing A-Z emits one temporary uppercase English letter
   without changing modes. Pending Chinese must be committed before the letter.
-- Chinese punctuation lives on **Ctrl**, following Microsoft Bopomofo, and
-  **Shift is reserved for plain ASCII**. Binding punctuation to Shift made one
-  physical key mean two things depending on mode, which is why it was changed;
-  do not move it back. `Ctrl+,` `Ctrl+.` `Ctrl+'` `Ctrl+;` and their
+- Shift+Space explicitly toggles character width. Half-width is the default;
+  full-width Shift+6 is `︿`. `Ctrl+,` `Ctrl+.` `Ctrl+'` `Ctrl+;` and their
   `Ctrl+Shift` variants must keep working in **both** Chinese and English mode,
   so the check has to precede the English-mode passthrough in both
   `filterKeyDown` and `onKeyDown`. `「」` sits on `Ctrl+[` / `Ctrl+]` and `『』`
@@ -450,9 +448,8 @@ it and the local reads as `$null`. Static check lives in
   Completed readings also offer their literal spelling within the
   first four candidates, including sentence editing. With no active syllable,
   bare DaQian tone keys emit their
-  tone marks (3=ˇ, 6=ˊ, 4=ˋ, 7=˙). Shift+Space no longer emits ˉ: Shift is
-  reserved for plain ASCII, so it emits a space like any shifted non-letter
-  key. The first-tone mark has no standalone binding. Numpad digits
+  tone marks (3=ˇ, 6=ˊ, 4=ˋ, 7=˙). Shift+Space toggles width without
+  inserting text. The first-tone mark has no standalone binding. Numpad digits
   and operators remain literal text. When completed segments already exist,
   raw Zhuyin and bare tone marks stay as protected segments in the editable
   composition; they must not commit the surrounding text like Enter.
@@ -478,15 +475,11 @@ it and the local reads as `$null`. Static check lives in
   `tests/pime_all_readings_audit.py`, which enumerates every Bopomofo slot and
   tone combination accepted by libchewing. Never replace this with a handful
   of reported syllable examples.
-- Candidate font, grid width, labels, and navigation can be changed through
-  PIME's Python protocol. The authorized native style lives under `native_ui/`
-  and is built from the exact bundled PIME `v1.3.0-stable` source. Install it
-  only through the explicit `-EnableUnsignedNativeUi` opt-in, only when PIME
-  has no unrelated modules, preserve the original DLLs, and restore them only
-  when the installed hashes still match our build. Fresh installs keep the
-  signed DLLs for game compatibility. Once opted in, persist that preference
-  across normal and EXE updates; never silently restore the signed UI during
-  a Python-layer update. `-DisableUnsignedNativeUi` is the explicit rollback.
+- Keep the signed PIME text service. Fresh installs bundle `v2.0.0-beta6`;
+  leave existing runtimes intact. CI extracts the bundled x86 Python without
+  installing it. Update the pinned SHA256 in `tools/extract_test_runtime.ps1`
+  when updating the vendor package. `win8_icon` selects `keyboard.ico` for
+  the Windows input picker; desktop and panel use `icon.ico`.
 
 Run `./build_release.ps1` for a distributable installer. Update all version
 locations together when cutting a new version.

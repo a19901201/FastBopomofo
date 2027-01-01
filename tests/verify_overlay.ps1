@@ -145,6 +145,7 @@ $requiredRelativeFiles = @(
     "__init__.py",
     "ime.json",
     "icon.ico",
+    "keyboard.ico",
     "fast_bopomofo_ime.py",
     "ime_completion.py",
     "ime_ranking.py",
@@ -203,6 +204,10 @@ elseif (Test-Path -LiteralPath $distImeJsonPath -PathType Leaf) {
         $ime = [IO.File]::ReadAllText($distImeJsonPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if (-not $ime.name) { $problems.Add("ime.json missing name") }
         if ($ime.icon -ne 'icon.ico') { $problems.Add('ime.json must reference icon.ico') }
+        if ($ime.win8_icon -ne 'keyboard.ico' -or
+            (Get-FileHash (Join-Path $moduleRoot 'keyboard.ico')).Hash -ne (Get-FileHash (Join-Path $projectRoot 'pime_module/keyboard.ico')).Hash) {
+            $problems.Add('keyboard picker icon mismatch')
+        }
         if ((Get-FileHash (Join-Path $moduleRoot 'icon.ico')).Hash -ne (Get-FileHash (Join-Path $projectRoot 'pime_module/icon.ico')).Hash) {
             $problems.Add('overlay icon differs from source')
         }

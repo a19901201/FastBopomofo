@@ -83,7 +83,7 @@ Section "安裝極速注音" SEC_MAIN
 
     InitPluginsDir
     SetOutPath "$PLUGINSDIR\payload"
-    File /oname=PIME-1.3.0-stable-setup.exe "..\vendor\PIME-1.3.0-stable-setup.exe"
+    File /oname=PIME-2.0.0-beta6-setup.exe "..\vendor\PIME-2.0.0-beta6-setup.exe"
     SetOutPath "$PLUGINSDIR\payload\overlay"
     File /r "..\dist\PIME-overlay\*"
 
