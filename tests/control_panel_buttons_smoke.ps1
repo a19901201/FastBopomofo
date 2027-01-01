@@ -111,6 +111,7 @@ try {
         return ,$copyList
     }
 
+    $fastTip = $imeConsts.FastTip
     $mockImeOps = New-FastBopomofoInputMethodOps `
         -GetLanguageList ({
             $copied = & $cloneMockImeLanguages $mockImeState.Languages
@@ -138,7 +139,10 @@ try {
         }.GetNewClosure()) `
         -TestTipRegistered ({
             param([string]$Tip)
-            if (Test-FastBopomofoTipEquals -Left $Tip -Right $imeConsts.FastTip) { return [bool]$mockImeState.FastRegistered }
+            if (-not [string]::IsNullOrWhiteSpace($Tip) -and
+                $Tip.Trim().Equals($fastTip.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+                return [bool]$mockImeState.FastRegistered
+            }
             return $false
         }.GetNewClosure())
 

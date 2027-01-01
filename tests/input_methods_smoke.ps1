@@ -60,25 +60,6 @@ function New-MockLangList {
     return ,$list
 }
 
-function Copy-MockLangList {
-    param($Source)
-    $list = New-Object "System.Collections.Generic.List[object]"
-    if ($null -eq $Source) { return ,$list }
-    foreach ($entry in $Source) {
-        $tips = New-Object "System.Collections.Generic.List[string]"
-        if ($null -ne $entry.InputMethodTips) {
-            foreach ($tipItem in $entry.InputMethodTips) {
-                $tips.Add([string]$tipItem)
-            }
-        }
-        $list.Add([pscustomobject]@{
-            LanguageTag     = [string]$entry.LanguageTag
-            InputMethodTips = $tips
-        })
-    }
-    return ,$list
-}
-
 function New-MockImeHarness {
     param(
         [object[]]$Entries,
@@ -106,17 +87,37 @@ function New-MockImeHarness {
         MutateAfterSetOverride = $MutateAfterSetOverride
     }
 
+    $copyMockLangList = {
+        param($Source)
+        $list = New-Object "System.Collections.Generic.List[object]"
+        if ($null -eq $Source) { return ,$list }
+        foreach ($entry in $Source) {
+            $tips = New-Object "System.Collections.Generic.List[string]"
+            if ($null -ne $entry.InputMethodTips) {
+                foreach ($tipItem in $entry.InputMethodTips) {
+                    $tips.Add([string]$tipItem)
+                }
+            }
+            $list.Add([pscustomobject]@{
+                LanguageTag     = [string]$entry.LanguageTag
+                InputMethodTips = $tips
+            })
+        }
+        return ,$list
+    }
+
+    $fastTip = $c.FastTip
     $ops = New-FastBopomofoInputMethodOps `
         -GetLanguageList ({
             if ($state.ThrowOnRead) { throw "模擬讀取清單失敗" }
-            $copied = Copy-MockLangList -Source $state.Languages
+            $copied = & $copyMockLangList $state.Languages
             return ,$copied
         }.GetNewClosure()) `
         -SetLanguageList ({
             param($LanguageList)
             if ($state.ThrowOnSetList) { throw "模擬寫入清單失敗" }
             $state.SetListCalls++
-            $state.Languages = Copy-MockLangList -Source $LanguageList
+            $state.Languages = & $copyMockLangList $LanguageList
             if ($null -ne $state.MutateAfterSetList) {
                 & $state.MutateAfterSetList $state
             }
@@ -145,7 +146,10 @@ function New-MockImeHarness {
         }.GetNewClosure()) `
         -TestTipRegistered ({
             param([string]$Tip)
-            if (Test-FastBopomofoTipEquals -Left $Tip -Right $c.FastTip) { return [bool]$state.FastRegistered }
+            if (-not [string]::IsNullOrWhiteSpace($Tip) -and
+                $Tip.Trim().Equals($fastTip.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+                return [bool]$state.FastRegistered
+            }
             return $false
         }.GetNewClosure())
 

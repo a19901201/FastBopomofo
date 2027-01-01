@@ -79,7 +79,9 @@ foreach ($script in Get-ChildItem -LiteralPath (Join-Path $projectRoot "tests") 
     Where-Object { $removedSmokeTests -notcontains $_.Name } |
     Sort-Object Name) {
     Invoke-Step $script.BaseName {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File $script.FullName
+        # Match Actions: the test runs in a child scope, not as the top-level script.
+        $testPath = $script.FullName.Replace("'", "''")
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -Command "& '$testPath'"
     }.GetNewClosure() | Out-Null
 }
 

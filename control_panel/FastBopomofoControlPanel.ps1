@@ -435,6 +435,7 @@ function New-FastBopomofoContext {
         PhrasesPath       = Join-Path $stateRoot "phrases.json"
         PinsPath          = Join-Path $stateRoot "pins.json"
         RestartPime       = ${function:Restart-Pime}
+        IsPimeRunning     = { param($path) @(Get-PimeProcesses -LauncherPath $path).Count -gt 0 }
         CheckUpdate       = ${function:Invoke-FastBopomofoUpdateCheck}
         InputMethods      = $inputMethods
         UiFont            = $script:UiFont
