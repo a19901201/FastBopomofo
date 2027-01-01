@@ -36,13 +36,13 @@ bool TrayIcon::add(HWND owner, UINT callbackMessage, const std::wstring& tooltip
     data_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data_.uCallbackMessage = callbackMessage;
 
-    // The helper has no icon resource of its own, so borrow the executable's.
+    // Load the shared FastBopomofo icon embedded in the executable.
     // Falling back to a stock icon keeps a missing resource from costing the
     // user the only obvious way into the control panel.
     data_.hIcon = static_cast<HICON>(::LoadImageW(
         ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
         ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON),
-        LR_DEFAULTCOLOR));
+        LR_DEFAULTCOLOR | LR_SHARED));
     if (data_.hIcon == nullptr)
         data_.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
 

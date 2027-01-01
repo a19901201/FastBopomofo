@@ -330,6 +330,7 @@ try {
         -LockAlreadyHeld
 
     # 捷徑一律放「所有使用者」的位置，避免提權者與操作者不同帳號時桌面空白。
+    $shortcutIcon = (Join-Path $targetModule "icon.ico") + ',0'
     $feedbackTool = Join-Path $targetModule "feedback-report.ps1"
     if (Test-Path -LiteralPath $feedbackTool) {
         $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
@@ -343,6 +344,7 @@ try {
         $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $feedbackTool + '"'
         $shortcut.WorkingDirectory = $targetModule
         $shortcut.Description = "檢查、移除或回報極速注音的轉換錯誤"
+        $shortcut.IconLocation = $shortcutIcon
         $shortcut.Save()
     }
 
@@ -359,6 +361,7 @@ try {
         $shortcut.Arguments = $spec.Arguments
         $shortcut.WorkingDirectory = $panelDir
         $shortcut.Description = "檢視狀態、開關功能、管理個人詞庫與查看按鍵對照"
+        $shortcut.IconLocation = $shortcutIcon
         $shortcut.Save()
     }
 
@@ -372,6 +375,7 @@ try {
         $shortcut.Arguments = $spec.Arguments
         $shortcut.WorkingDirectory = $panelDir
         $shortcut.Description = "啟動極速注音並開啟控制台"
+        $shortcut.IconLocation = $shortcutIcon
         $shortcut.Save()
     }
 

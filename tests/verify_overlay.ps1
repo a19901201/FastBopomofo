@@ -144,6 +144,7 @@ if (-not (Test-Path -LiteralPath $moduleRoot -PathType Container)) {
 $requiredRelativeFiles = @(
     "__init__.py",
     "ime.json",
+    "icon.ico",
     "fast_bopomofo_ime.py",
     "ime_completion.py",
     "ime_ranking.py",
@@ -201,6 +202,10 @@ elseif (Test-Path -LiteralPath $distImeJsonPath -PathType Leaf) {
     try {
         $ime = [IO.File]::ReadAllText($distImeJsonPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if (-not $ime.name) { $problems.Add("ime.json missing name") }
+        if ($ime.icon -ne 'icon.ico') { $problems.Add('ime.json must reference icon.ico') }
+        if ((Get-FileHash (Join-Path $moduleRoot 'icon.ico')).Hash -ne (Get-FileHash (Join-Path $projectRoot 'pime_module/icon.ico')).Hash) {
+            $problems.Add('overlay icon differs from source')
+        }
         if (-not $ime.version) { $problems.Add("ime.json missing version") }
         if ($ime.guid -ne $expectedGuid) {
             $problems.Add("ime.json guid mismatch: expected '$expectedGuid', got '$($ime.guid)'")
