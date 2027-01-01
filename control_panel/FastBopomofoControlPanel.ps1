@@ -41,6 +41,7 @@ Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot "logging.ps1")
 . (Join-Path $PSScriptRoot "update_check.ps1")
 . (Join-Path $PSScriptRoot "restart_pime.ps1")
+. (Join-Path $PSScriptRoot "input_methods.ps1")
 
 function Enable-DoubleBuffer {
     param([System.Windows.Forms.Control]$Control)
@@ -410,6 +411,14 @@ function New-FastBopomofoContext {
         if (Test-Path -LiteralPath $candidate) { $pythonPath = $candidate }
     }
 
+    $inputMethodOps = New-FastBopomofoInputMethodOps
+    $inputMethods = @{
+        Ops        = $inputMethodOps
+        GetState   = ${function:Get-FastBopomofoInputMethodState}
+        SetDefault = ${function:Set-FastBopomofoAsDefaultInputMethod}
+        Notify     = $null
+    }
+
     [pscustomobject]@{
         StateRoot         = $stateRoot
         BackupRoot        = $backupRoot
@@ -426,7 +435,9 @@ function New-FastBopomofoContext {
         PhrasesPath       = Join-Path $stateRoot "phrases.json"
         PinsPath          = Join-Path $stateRoot "pins.json"
         RestartPime       = ${function:Restart-Pime}
+        IsPimeRunning     = { param($path) @(Get-PimeProcesses -LauncherPath $path).Count -gt 0 }
         CheckUpdate       = ${function:Invoke-FastBopomofoUpdateCheck}
+        InputMethods      = $inputMethods
         UiFont            = $script:UiFont
         MonoFont          = $script:MonoFont
         Theme             = $script:Theme

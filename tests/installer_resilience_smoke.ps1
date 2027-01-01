@@ -82,8 +82,28 @@ if ($install -match 'input_methods\\chewing') {
 if ($install -match 'InputMethodTips\.Insert\(\s*0') {
     $problems += "install.ps1 must append FastBopomofo instead of forcing it to index 0"
 }
-if ($install -match 'Set-WinDefaultInputMethodOverride') {
-    $problems += "install.ps1 must not overwrite the user's existing default input method override"
+$overrideMatches = [regex]::Matches($install, 'Set-WinDefaultInputMethodOverride')
+if ($overrideMatches.Count -ne 1) {
+    $problems += "install.ps1 must call Set-WinDefaultInputMethodOverride in exactly one opt-in helper location (found $($overrideMatches.Count))"
+}
+elseif ($install -notmatch '(?s)function\s+Set-FastBopomofoDefaultInputMethod\s*\{.*?Set-WinDefaultInputMethodOverride.*?\r?\n\}') {
+    $problems += "Set-WinDefaultInputMethodOverride must be confined inside Set-FastBopomofoDefaultInputMethod"
+}
+if ($install -notmatch '\[switch\]\$SetAsDefaultInputMethod') {
+    $problems += "install.ps1 must expose opt-in [switch]`$SetAsDefaultInputMethod (default false)"
+}
+$chewingClearIndex = $install.IndexOf('Remove-FastBopomofoNewlyAddedChewingFromLanguageList `')
+$languageSetIndex = $install.IndexOf('Set-WinUserLanguageList -LanguageList $languages -Force')
+$defaultApplyIndex = $install.IndexOf('if ($SetAsDefaultInputMethod)')
+$regsvrIndex = $install.IndexOf('SysWOW64\regsvr32.exe')
+if ($defaultApplyIndex -lt 0 -or
+    $defaultApplyIndex -lt $regsvrIndex -or
+    $defaultApplyIndex -lt $chewingClearIndex -or
+    $defaultApplyIndex -lt $languageSetIndex) {
+    $problems += "install.ps1 must only apply default input method override when -SetAsDefaultInputMethod is set, after regsvr32, chewing language-list cleanup, and Set-WinUserLanguageList"
+}
+if ($install -match 'reg\.exe|ntuser\.dat|RegistryHive\]::Users|__FastBopomofo_DefaultUser|Renumber') {
+    $problems += "install.ps1 must not mount Default User, edit other accounts' hives, or renumber registry entries"
 }
 if ($install -match 'Copy-Item.*PIMETextService\.dll') {
     $problems += "install.ps1 must never copy or replace shared PIMETextService.dll binaries"
