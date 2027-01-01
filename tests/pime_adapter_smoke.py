@@ -408,6 +408,46 @@ def force_composition_text(service, text: str, *, locked: bool = True) -> None:
     service._render_buffer()
 
 
+def check_composition_edges():
+    home, end = 0x24, 0x23
+    ime = FastBopomofoTextService(DummyClient())
+    assert not filter_key(ime, 'filterKeyDown', home, 1)['return']
+
+    def move(code, seq, expected):
+        assert filter_key(ime, 'filterKeyDown', code, seq)['return']
+        reply = special_key(ime, code, seq + 1)
+        assert reply['compositionString'] == expected, reply
+        assert reply['compositionCursor'] == (0 if code == home else len(expected)), reply
+        assert not reply.get('commitString') and not ime.showCandidates
+
+    press(ime, 's', 2)
+    move(home, 3, 'ㄋ')
+    move(home, 5, 'ㄋ')
+    move(end, 7, 'ㄋ')
+    press(ime, 'u', 9)
+    press(ime, '3', 10)
+    press(ime, 'c', 11)
+    move(home, 12, '你ㄏ')
+    move(end, 14, '你ㄏ')
+    press(ime, 'l', 16)
+    press(ime, '3', 17)
+    assert ime.compositionString == '你好'
+    assert not filter_key(ime, 'filterKeyDown', home, 18, control=True)['return']
+    special_key(ime, 0x28, 19)
+    assert ime.showCandidates
+    move(home, 20, '你好')
+    assert ime.focus_index == -1
+    move(end, 22, '你好')
+    special_key(ime, 0x08, 24)
+    move(home, 25, '你')
+    press(ime, 'c', 27)
+    assert ime.compositionString == 'ㄏ你'
+    move(end, 28, 'ㄏ你')
+    move(home, 30, 'ㄏ你')
+    press(ime, 's', 32)
+    assert ime.compositionString == 'ㄋㄏ你'
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as appdata:
         os.environ["APPDATA"] = appdata
@@ -424,6 +464,7 @@ def main() -> None:
             encoding="utf-8",
         ) as preference_handle:
             preference_handle.write('{"enabled": false}')
+        check_composition_edges()
         service = FastBopomofoTextService(DummyClient())
         # This service corrects 你 and later commits; with commit-time phrase
         # learning that would teach the shared store and change what later

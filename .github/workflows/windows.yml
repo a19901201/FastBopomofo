@@ -1,0 +1,270 @@
+﻿name: Windows checks and release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, release]
+  pull_request:
+    branches: [main, release]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release-source:
+    if: github.event_name == 'pull_request' && github.base_ref == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure PR into release comes from same-repo main
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ] || [ "$HEAD_REF" != "main" ]; then
+            echo "Error: Only PRs from same-repository 'main' may merge into 'release' (got '${HEAD_REPO}:${HEAD_REF}', expected '${BASE_REPO}:main')."
+            exit 1
+          fi
+          echo "OK: PR source is '${HEAD_REPO}:${HEAD_REF}'."
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+      - name: Test candidate UI foreground policy
+        shell: powershell
+        run: .\tests\candidate_ui_policy_smoke.ps1
+      - name: Test installer packages every script it loads
+        shell: powershell
+        run: .\tests\installer_payload_smoke.ps1
+      - name: Test installer survives stale PIME state and logs failures
+        shell: powershell
+        run: .\tests\installer_resilience_smoke.ps1
+      - name: Test install.ps1 keeps the Apps list version in step
+        shell: powershell
+        run: ./tests/uninstall_entry_smoke.ps1
+      - name: Test licence encoding and version consistency
+        shell: powershell
+        run: .\tests\release_consistency_smoke.ps1
+      - name: Test no JSON file carries a UTF-8 BOM
+        shell: powershell
+        run: .\tests\json_encoding_smoke.ps1
+      - name: Test PIME restart reports failure honestly
+        shell: powershell
+        run: .\tests\restart_pime_smoke.ps1
+      - name: Test every control panel button is clickable without error
+        shell: powershell
+        run: .\tests\control_panel_buttons_smoke.ps1
+      - name: Test control panel shell, modules and keymap parity
+        shell: powershell
+        run: .\tests\control_panel_smoke.ps1
+      - name: Test the sync panel actually merges, not just that it clicks
+        shell: powershell
+        run: .\tests\sync_panel_smoke.ps1
+      - name: Test the keymap panel refuses a layout that cannot type every sound
+        shell: powershell
+        run: .\tests\keymap_panel_smoke.ps1
+      - name: Test candidate filter split panes
+        shell: powershell
+        run: .\tests\hidden_filter_panes_smoke.ps1
+      - name: Test health check detects a broken install
+        shell: powershell
+        run: .\tests\health_check_smoke.ps1
+      - name: Test user data backup rotates and restores
+        shell: powershell
+        run: .\tests\backup_user_data_smoke.ps1
+      - name: Test audit tool reports only what it verified
+        shell: powershell
+        run: .\tests\audit_text_service_smoke.ps1
+      - name: Build PIME overlay
+        shell: powershell
+        run: ./build_pime_overlay.ps1
+      - name: Verify PIME overlay
+        shell: powershell
+        run: ./tests/verify_overlay.ps1
+  keys:
+    # 真正按下按鍵、看輸出什麼的測試。音節邊界、按住不放、上下文學習、
+    # 詞頻表、全讀音稽核——這些只有這一份在守，而它們需要 32 位元 Python
+    # 才載得動 libchewing。之前因此只在本機跑：改完轉接層忘了本機跑，CI 會
+    # 全綠而輸入法是壞的。setup-python 給得了 x86，PIME 那兩個檔抓下來就好。
+    #
+    # 路徑一律用正斜線。反斜線寫進 YAML 會在中途被當成跳脫字元吃掉（\t 變成 Tab、\f 變成換頁），而那種壞法在檔案裡看不出來。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: "x86"
+      - name: Fetch the pinned PIME runtime files
+        shell: powershell
+        run: ./tools/fetch_pime_runtime.ps1 -Destination pime-ci
+      - name: Build PIME overlay
+        shell: powershell
+        run: ./build_pime_overlay.ps1
+      - name: Test key behaviour end to end
+        shell: powershell
+        env:
+          PIME_ROOT: ${{ github.workspace }}/pime-ci
+        run: python tests/pime_adapter_smoke.py
+      - name: Audit every reading in the index
+        shell: powershell
+        env:
+          PIME_ROOT: ${{ github.workspace }}/pime-ci
+        run: python tests/pime_all_readings_audit.py
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+    needs: [test, keys]
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Verify release commit merges same-repo main
+        shell: pwsh
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_FORCED: ${{ github.event.forced }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_FORCED -eq "true") {
+            throw "Refusing to release from a force-push to release."
+          }
+          if (-not $env:EVENT_BEFORE -or $env:EVENT_BEFORE -match '^0+$') {
+            throw "Refusing to release without a previous release commit."
+          }
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch origin/main." }
+          git fetch --tags origin
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch tags." }
+
+          $parents = @((git rev-list --parents -n 1 HEAD).Trim().Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+          if ($parents.Count -ne 3) {
+            throw "Release commit must be a 2-parent merge commit (found $($parents.Count - 1) parent(s))."
+          }
+          $headCommit = $parents[0]
+          $firstParent = $parents[1]
+          $secondParent = $parents[2]
+
+          if ($firstParent -ne $env:EVENT_BEFORE) {
+            throw "First parent ($firstParent) does not match previous release commit ($env:EVENT_BEFORE)."
+          }
+          git merge-base --is-ancestor $secondParent refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Second parent ($secondParent) is not contained in origin/main."
+          }
+          git diff --quiet $secondParent $headCommit
+          if ($LASTEXITCODE -ne 0) {
+            throw "Merged release tree differs from the merged main commit ($secondParent)."
+          }
+          Write-Output "OK: release commit $headCommit merges main commit $secondParent onto $firstParent with matching content."
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $imeJson = Get-Content -LiteralPath "pime_module/ime.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ver = [string]$imeJson.version
+          if (-not $ver -or $ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version in pime_module/ime.json: '$ver'"
+          }
+          $tag = "v$ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Refuse to overwrite an existing version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          git rev-parse --verify --quiet "refs/tags/$tag" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Tag '$tag' already exists locally; refusing to overwrite an existing release."
+          }
+          $null = git ls-remote --exit-code --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -eq 0) {
+            throw "Remote tag '$tag' already exists; refusing to overwrite an existing release."
+          }
+          elseif ($LASTEXITCODE -ne 2) {
+            throw "Failed to check remote tag '$tag' (exit code $LASTEXITCODE)."
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+          }
+          try {
+            $null = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" -Headers $headers -TimeoutSec 30
+            throw "GitHub Release '$tag' already exists; refusing to overwrite an existing release."
+          }
+          catch {
+            $status = $null
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+              $status = [int]$_.Exception.Response.StatusCode
+            }
+            if ($status -ne 404) {
+              throw "Unable to verify release absence for '$tag' (HTTP $status): $($_.Exception.Message)"
+            }
+          }
+          Write-Output "OK: version '$tag' has not been released yet."
+          exit 0
+      - name: Install NSIS
+        shell: powershell
+        run: choco install nsis --version=3.12 -y --no-progress
+      - name: Build installer
+        shell: powershell
+        run: ./build_release.ps1
+      - name: Verify PIME overlay
+        shell: powershell
+        run: ./tests/verify_overlay.ps1
+      - name: Verify installer package
+        shell: powershell
+        run: ./tests/verify_installer.ps1
+      # Release 頁第一眼就要有 EXE 的直接下載連結。版本號由 ime.json 動態決定。
+      # 用 pwsh 寫檔：Windows PowerShell 5.1 的 utf8 會加 BOM。
+      - name: Write release notes
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
+          $exe = "FastBopomofo-Setup-$ver.exe"
+          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/$exe"
+          @(
+            "## 下載"
+            ""
+            "**→ [$exe]($url)**（點了直接下載）"
+            ""
+            "1. 下載後執行，允許系統管理員權限。"
+            "2. Windows 若跳出 SmartScreen 警告，按「其他資訊 → 仍要執行」。"
+            "3. 安裝完成後，請以 ``Win+Space`` 手動選擇「極速注音」；不會自動設為預設輸入法，也不會隱藏或移除新酷音與其他輸入法。"
+            ""
+            "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
+            "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
+          ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.version.outputs.tag }}
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            release/FastBopomofo-Setup-${{ steps.version.outputs.version }}.exe
+            release/SHA256SUMS.txt
