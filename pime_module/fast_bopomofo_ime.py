@@ -209,6 +209,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         self.segments: list[BufferedSyllable] = []
         self.focus_index: int | None = None
         self.replacement_index: int | None = None
+        self._reading_detached = False
         self.reading_open = False
         self.candidate_page = 0
         self.candidate_choices: list[CandidateChoice] = []
@@ -460,8 +461,10 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return True
         if keyEvent.keyCode == VK_DOWN:
             return self._has_candidate_target()
-        if keyEvent.keyCode in (VK_LEFT, VK_RIGHT, VK_HOME, VK_END):
-            return bool(self.segments) and not self.session.preedit
+        if keyEvent.keyCode in (VK_HOME, VK_END):
+            return bool(self.segments or self.session.preedit)
+        if keyEvent.keyCode in (VK_LEFT, VK_RIGHT):
+            return self._reading_detached or (bool(self.segments) and not self.session.preedit)
         if keyEvent.keyCode in (VK_RETURN, VK_BACK, VK_ESCAPE, VK_DELETE):
             return self.isComposing()
         if symbol_for_event(keyEvent.keyCode, keyEvent.charCode) is not None:
@@ -481,12 +484,38 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             self._toggle_language_mode()
         # Mirrors filterKeyDown: ahead of the English-mode passthrough so the
         # Ctrl punctuation shortcuts work in both modes.
+        if self._reading_detached and keyEvent.keyCode not in (VK_HOME, VK_END, VK_ESCAPE):
+            # Editing away from the reading preserves its visible symbols.
+            at_start = self.focus_index == -1
+            self._reading_detached = False
+            self._buffer_literal_text(self.session.preedit)
+            self.focus_index = -1 if at_start else len(self.segments) - 1
+            self._render_buffer()
         ctrl_punctuation = self._ctrl_punctuation(keyEvent)
         if ctrl_punctuation is not None:
             self._emit_punctuation(ctrl_punctuation)
             return True
         if self.english_mode:
             return False
+        if keyEvent.keyCode in (VK_HOME, VK_END):
+            if not (self.segments or self.session.preedit):
+                return False
+            # Keep unfinished Zhuyin at its original position. Returning to
+            # its end lets the user continue typing the same syllable.
+            if self.session.preedit:
+                if self.replacement_index is None:
+                    self.replacement_index = (
+                        len(self.segments) if self.focus_index is None else self.focus_index + 1
+                    )
+                self._reading_detached = (
+                    keyEvent.keyCode == VK_HOME or self.replacement_index != len(self.segments)
+                )
+            else:
+                self.replacement_index = None
+                self._reading_detached = False
+            self.focus_index = -1 if keyEvent.keyCode == VK_HOME else len(self.segments) - 1
+            self._render_buffer()
+            return True
         numpad_text = self._numpad_text(keyEvent)
         if numpad_text is not None:
             self._emit_direct_text(numpad_text)
@@ -557,17 +586,9 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             if self.focus_index is None:
                 self.focus_index = len(self.segments) - 1
             delta = -1 if keyEvent.keyCode == VK_LEFT else 1
+            self.replacement_index = None
             self.focus_index = max(
                 -1, min(len(self.segments) - 1, self.focus_index + delta)
-            )
-            self._render_buffer()
-            return True
-
-        if keyEvent.keyCode in (VK_HOME, VK_END):
-            if not self.segments or self.session.preedit:
-                return False
-            self.focus_index = (
-                -1 if keyEvent.keyCode == VK_HOME else len(self.segments) - 1
             )
             self._render_buffer()
             return True
@@ -784,6 +805,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         return key_code in (VK_SHIFT, 0xA0, 0xA1)
 
     def _toggle_language_mode(self) -> None:
+        self._reading_detached = False
         if self.session.preedit:
             # Microsoft Bopomofo cancels an unfinished reading when a short
             # Shift press switches language mode.  Never leave half a reading
@@ -1521,7 +1543,9 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         composition = "".join(segment_texts)
         self.setCompositionString(composition)
 
-        if active_text:
+        if active_text and self._reading_detached:
+            cursor = 0 if self.focus_index == -1 else len(composition)
+        elif active_text:
             cursor = len("".join(segment_texts[:active_index])) + len(active_text)
         elif self.focus_index is not None and self.segments:
             cursor = len("".join(segment_texts[: self.focus_index + 1]))
@@ -1607,6 +1631,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         self.setShowCandidates(False)
 
     def _clear_all(self) -> None:
+        self._reading_detached = False
         self.session.clear()
         self.segments.clear()
         self.focus_index = None
