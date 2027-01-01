@@ -7,6 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # The helper runs in its own process and never loads into a host application,
 # so it needs no TSF, no libIME2, and no COM plumbing -- only Win32 and GDI.
+set(APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../../pime_module/icon.ico")
+if(NOT EXISTS "${APP_ICON}")
+    set(APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.ico")
+endif()
 configure_file(icon.rc.in "${CMAKE_CURRENT_BINARY_DIR}/icon.rc" @ONLY)
 add_executable(FastBopomofoCandidateUI WIN32
     "${CMAKE_CURRENT_BINARY_DIR}/icon.rc"

@@ -1,1 +1,1 @@
-1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/../../pime_module/icon.ico"
+1 ICON "@APP_ICON@"

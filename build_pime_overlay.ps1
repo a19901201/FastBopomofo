@@ -143,6 +143,8 @@ New-Item -ItemType Directory -Path $nativeUiHelperDest -Force | Out-Null
 Copy-RequiredFile (Join-Path $nativeUiSource "LGPL-2.0.txt") (Join-Path $nativeUiDest "LGPL-2.0.txt")
 Copy-RequiredFile (Join-Path $nativeUiSource "README.md") (Join-Path $nativeUiDest "README.md")
 Copy-RequiredFile (Join-Path $nativeUiSource "helper\CMakeLists.txt") (Join-Path $nativeUiHelperDest "CMakeLists.txt")
+Copy-RequiredFile (Join-Path $nativeUiSource "helper\icon.rc.in") (Join-Path $nativeUiHelperDest "icon.rc.in")
+Copy-RequiredFile (Join-Path $pimeModuleRoot 'icon.ico') (Join-Path $nativeUiHelperDest 'icon.ico')
 Copy-RequiredFile (Join-Path $nativeUiSource "helper\build_helper.ps1") (Join-Path $nativeUiHelperDest "build_helper.ps1")
 Copy-Item -LiteralPath (Join-Path $nativeUiSource "helper\src") `
     -Destination (Join-Path $nativeUiHelperDest "src") -Recurse -Force

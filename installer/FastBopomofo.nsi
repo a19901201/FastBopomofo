@@ -100,6 +100,7 @@ Section "安裝極速注音" SEC_MAIN
     ${EndIf}
 
     WriteUninstaller "$INSTDIR\Uninstall.exe"
+    SetOutPath "$INSTDIR"
 
     CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\解除安裝${PRODUCT_NAME}.lnk" \
