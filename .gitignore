@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+release/
+release-staging/
+tmp/
+*.log
+
+# Built out-of-process candidate UI helper binaries.
+# FastBopomofoCandidateUI.exe is compiled automatically from source during
+# overlay builds and tests rather than committed as a prebuilt executable.
+native_ui/helper/bin/
+
+# Legacy in-process candidate DLL artifacts (removed from the build path).
+# Kept ignored so local leftovers cannot be committed accidentally.
+native_ui/bin/
+native_ui/src/
+native_ui/build_native_ui.ps1

@@ -1,0 +1,11 @@
+{
+  "name": "極速注音",
+  "version": "1.0.0",
+  "guid": "{C9EEDE52-A445-489B-ABEA-A58A16CB90EE}",
+  "locale": "zh-Hant-TW",
+  "fallbackLocale": "zh-TW",
+  "icon": "",
+  "win8_icon": "",
+  "moduleName": "fast_bopomofo_ime",
+  "serviceName": "FastBopomofoTextService"
+}

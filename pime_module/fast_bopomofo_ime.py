@@ -1,0 +1,1632 @@
+#! python3
+"""PIME adapter for an editable, character-by-character Bopomofo buffer."""
+
+from __future__ import annotations
+
+import os
+import time
+import winsound
+
+from keycodes import *
+from textService import TextService
+
+from . import fast_libchewing
+from .bopomofo_core.autocorrect import Autocorrector
+from .bopomofo_core.bigram_model import shared_model as shared_language_model
+from .bopomofo_core.candidate_ui_client import shared_client as candidate_ui_client
+from .bopomofo_core.completion_store import CompletionStore, autocomplete_enabled
+from .bopomofo_core.context_store import ContextStore
+from .bopomofo_core.feedback_store import FeedbackStore
+from .bopomofo_core.keymap import load_layout, symbol_for_event
+from .bopomofo_core.libchewing_provider import LibChewingProvider
+from .bopomofo_core.pair_store import PairStore
+from .bopomofo_core.usage_store import UsageStore
+from .bopomofo_core.word_usage import WordUsageStore
+from .bopomofo_core.phrase_store import (
+    MAX_PHRASE_LENGTH,
+    MIN_PHRASE_LENGTH,
+    PhraseStore,
+)
+from .bopomofo_core.phonetic_corrector import PhoneticCorrector
+from .bopomofo_core.phonetic_preference import correction_enabled
+from .bopomofo_core.pinned_store import PinnedStore
+from .bopomofo_core.request_trace import shared_trace as request_trace
+from .bopomofo_core.session import CandidateSession
+from .ime_completion import CompletionMixin
+from .ime_ranking import PhraseRankingMixin
+# CandidateChoice 由這裡匯出：測試與 tools/ 從本模組匯入它。
+from .ime_types import BOPOMOFO_TEXT, BufferedSyllable, CandidateChoice  # noqa: F401
+from .bopomofo_core.state import (
+    SLOT_ORDER,
+    TONES,
+    Event,
+    EventKind,
+    slot_for,
+)
+
+
+VK_OEM_QUOTE = 0xDE
+VK_OEM_SEMICOLON = 0xBA
+VK_OEM_COMMA = 0xBC
+VK_OEM_PERIOD = 0xBE
+VK_OEM_SLASH = 0xBF
+VK_OEM_LBRACKET = 0xDB
+VK_OEM_RBRACKET = 0xDD
+
+# Microsoft Bopomofo puts Chinese punctuation on Ctrl and leaves Shift for
+# plain ASCII. Binding punctuation to Shift instead made one physical key mean
+# two different things depending on mode: Shift+, produced 「，」 while composing
+# but 「<」 once the same Shift had toggled English, which is the inconsistency
+# this table exists to remove.
+#
+# These apply in Chinese and English mode alike -- being usable without
+# switching modes is the point of the Ctrl convention.
+#
+# Deliberate departure from Microsoft: 「」 sits on Ctrl+[ ] where Microsoft
+# puts 【】. 「」 is the primary quotation mark in Traditional Chinese and 【】
+# is comparatively rare, so the common case gets the shorter chord and the
+# nested quotes 『』 take Ctrl+Shift.
+# What a shifted non-letter key stands for when the host supplies no charCode.
+# charCode is preferred because it follows the active keyboard layout, but
+# without a fallback the key would drop through to the Bopomofo table and a
+# shifted punctuation key would insert a Bopomofo symbol instead of a symbol.
+SHIFTED_ASCII_FALLBACK = {
+    0x20: " ",
+    0x31: "!", 0x32: "@", 0x33: "#", 0x34: "$", 0x35: "%",
+    0x36: "^", 0x37: "&", 0x38: "*", 0x39: "(", 0x30: ")",
+    VK_OEM_SEMICOLON: ":",
+    0xBB: "+",
+    VK_OEM_COMMA: "<",
+    0xBD: "_",
+    VK_OEM_PERIOD: ">",
+    VK_OEM_SLASH: "?",
+    0xC0: "~",
+    VK_OEM_LBRACKET: "{",
+    0xDC: "|",
+    VK_OEM_RBRACKET: "}",
+    VK_OEM_QUOTE: '"',
+}
+
+# TSF delivers a preserved key through ITfKeyStrokeMgr rather than the key
+# event sink. Defined here rather than imported so the module still loads on a
+# PIME build whose textService.py predates preserved-key support.
+TF_MOD_ON_KEYUP = 0x0200
+# Ours alone. Changing it would orphan the registration TSF already holds.
+SHIFT_TOGGLE_GUID = "b49c9889-e9fa-456a-b459-a8b83d8c3ffc"
+CTRL_PUNCTUATION = {
+    (VK_OEM_COMMA, False): "，",
+    (VK_OEM_PERIOD, False): "。",
+    (VK_OEM_QUOTE, False): "、",
+    (VK_OEM_SEMICOLON, False): "；",
+    (VK_OEM_SEMICOLON, True): "：",
+    (VK_OEM_SLASH, True): "？",
+    (0x31, True): "！",
+    (VK_OEM_LBRACKET, False): "「",
+    (VK_OEM_RBRACKET, False): "」",
+    (VK_OEM_LBRACKET, True): "『",
+    (VK_OEM_RBRACKET, True): "』",
+}
+CANDIDATE_PAGE_SIZE = 10
+MAX_PHRASE_CHOICES = 12
+CANDIDATES_PER_ROW = 2
+CANDIDATE_SELECTION_LABELS = "1234567890"
+NUMPAD_TEXT = {
+    **{key_code: str(key_code - 0x60) for key_code in range(0x60, 0x6A)},
+    0x6A: "*",  # VK_MULTIPLY
+    0x6B: "+",  # VK_ADD
+    0x6D: "-",  # VK_SUBTRACT
+    0x6E: ".",  # VK_DECIMAL
+    0x6F: "/",  # VK_DIVIDE
+}
+
+
+
+class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
+    def __init__(self, client):
+        super().__init__(client)
+        appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
+        pin_path = os.path.join(appdata, "FastBopomofo", "pins.json")
+        phrase_path = os.path.join(appdata, "FastBopomofo", "phrases.json")
+        feedback_path = os.path.join(appdata, "FastBopomofo", "feedback.json")
+        # 自訂鍵位。無效或壞掉的配置會退回內建大千：寧可鍵位跟使用者預期不同，
+        # 也不要因為改壞一個檔案就完全打不出中文。這裡不回報原因——輸入法沒有
+        # 可以說話的地方，而按鍵追蹤預設是關的。負責解釋的是控制台的「按鍵配置」
+        # 分頁，它在存檔前就會驗，也會在開啟時說明目前這份配置有什麼問題。
+        load_layout()
+        provider = LibChewingProvider(fast_libchewing)
+        self.session = CandidateSession(provider, PinnedStore(pin_path))
+        self.phrase_store = PhraseStore(phrase_path)
+        # 使用次數獨立存放。統計檔壞掉或不見只損失統計，phrases.json 那 288 筆
+        # 不可取代的資料完全不受影響——這是刻意不改主檔格式的理由。
+        self.usage_store = UsageStore(
+            os.path.join(appdata, "FastBopomofo", "usage.json")
+        )
+        self.feedback_store = FeedbackStore(feedback_path)
+        # 「這個讀音接在哪個字後面時你選了什麼」。跟 usage.json 一樣獨立存放：
+        # phrases.json 是不可取代的資料，改它的格式就要背一個遷移，而這個檔
+        # 壞掉或不見只讓選字退回原本的行為。
+        self.context_store = ContextStore(
+            os.path.join(appdata, "FastBopomofo", "contexts.json")
+        )
+        # 你自己的詞頻表。字的層級分不出「不」和「步」，詞的層級（不要／
+        # 下一步）根本沒有歧義——讀音串不同，不會互相干擾。
+        self.word_usage = WordUsageStore(
+            os.path.join(appdata, "FastBopomofo", "word_usage.json")
+        )
+        # 自動完成：你打過的句子，打到一半時提示後半段，按 Tab 接上。只提示、
+        # 不改排序，見 completion_store.py。開關跟讀音改字一樣只在啟動時讀一次。
+        self.completion_store = CompletionStore(
+            os.path.join(appdata, "FastBopomofo", "completions.json")
+        )
+        self.autocomplete = autocomplete_enabled()
+        # 目前畫面上的提示 (文字, 讀音)；None 表示沒有提示，Tab 照常交給應用程式。
+        self.completion: tuple[str, list[str]] | None = None
+        # 按 Esc 收掉的那一個提示。同一段組字區不要再冒出同一個提示。
+        self.completion_dismissed: tuple | None = None
+        # 提示是不是交給行程外候選視窗畫的。是的話 PIME 的訊息窗只顯示一個空白，
+        # 當作定位信標；不是的話（輔助程式沒在跑）就由訊息窗顯示完整文字。
+        self.completion_via_helper = False
+        # 你打字時哪兩個字常連在一起，給詞網格判斷上下文（在｜是 vs 在｜適）。
+        # 第一次啟動時用既有的送出紀錄預先學一輪，不必從零累積。
+        pair_path = os.path.join(appdata, "FastBopomofo", "pairs.json")
+        first_run = not os.path.exists(pair_path)
+        self.pair_store = PairStore(pair_path)
+        if first_run:
+            try:
+                self.pair_store.bootstrap(self.usage_store.texts())
+            except Exception:
+                # 預先學習只是加速；失敗就從零開始累積，不能擋住輸入法啟動。
+                pass
+        # 詞的雙詞語言模型（libchewing-data，CC BY 4.0）。整個行程共用一份；
+        # 讀不到就是 None，整句選字退回只看詞頻的算法。
+        self.language_model = shared_language_model()
+        if self.language_model is not None:
+            # 讀音比例的索引第一次用到才建，要掃過整份詞庫；放在按鍵裡實測讓
+            # 第一個整句選字卡了 405 ms。在這裡先建好（整個行程只建一次）。
+            self._reading_share(["ㄕˋ"], "是")
+        self.autocorrector = Autocorrector()
+        self.phonetic_corrector = PhoneticCorrector(MAX_PHRASE_LENGTH)
+        # 讀一次就好。打字路徑上碰硬碟會卡住宿主程式的輸入執行緒。
+        self.phonetic_correction = correction_enabled()
+        self.english_mode = False
+        self.last_key_event = None
+        self.last_key_down_time = 0.0
+        self.pending_shift_toggle = False
+        # Set once TSF has actually delivered the preserved key. Two routes
+        # reporting one release would toggle twice and look like nothing
+        # happening — the exact symptom this was written to fix — so the
+        # fallback stands down as soon as the better route proves itself.
+        self.shift_preserved_key_seen = False
+        # 目前按著沒放的實體鍵。用來認出鍵盤自動重複：Windows 會在按住時
+        # 一直送 key down 而中間沒有 key up，那是同一次擊鍵，不是使用者
+        # 又打了一次。
+        self.held_key_code = None
+
+        # Completed syllables remain in one TSF composition.  This keeps the
+        # underline under the entire uncommitted run and makes every character
+        # reachable with Left/Right instead of committing one character at a
+        # time.
+        self.segments: list[BufferedSyllable] = []
+        self.focus_index: int | None = None
+        self.replacement_index: int | None = None
+        self.reading_open = False
+        self.candidate_page = 0
+        self.candidate_choices: list[CandidateChoice] = []
+        self.candidate_ui = candidate_ui_client()
+
+    def _mirror_candidates(self) -> None:
+        """Sends the current candidate page to the out-of-process window.
+
+        Visibility is driven from three separate PIME setters, so the mirror
+        reads the resulting state rather than any one call's argument. That
+        makes it immune to the order in which the list, the cursor, and the
+        visibility flag are set during a single key event.
+
+        The mirror is additive: what PIME's own window receives is unchanged,
+        so a missing or stalled helper leaves typing exactly as it is today.
+        It is also cosmetic, so no failure here may escape into the key
+        handler and break composition.
+        """
+        try:
+            if self.showCandidates and self.candidateList:
+                self.candidate_ui.show(self.candidateList, self.candidateCursor or 0)
+            elif (
+                getattr(self, "completion", None) is not None
+                and getattr(self, "completion_via_helper", False)
+            ):
+                # 候選頁與提示共用同一個視窗，也共用這一個出口：候選頁一收起來
+                # 就送 HIDE 的話，提示會在每一次按鍵之間閃掉又冒出來。
+                self.candidate_ui.show_hint(self.completion[0])
+            else:
+                self.candidate_ui.hide()
+        except Exception:
+            pass
+
+    def handleRequest(self, msg):
+        reply = super().handleRequest(msg)
+        # Off unless the user turns it on. Records which callbacks arrive, not
+        # what was typed -- see bopomofo_core/request_trace.py.
+        request_trace.record(msg, reply, {
+            "english_mode": self.english_mode,
+            "keyboard_open": self.keyboardOpen,
+        })
+        try:
+            self._apply_beacon_mode(reply)
+        except Exception:
+            # This runs on every key event and only shrinks a window. Like the
+            # rest of the mirror it is cosmetic, so a failure here must leave
+            # the reply exactly as the input method built it rather than take
+            # the keystroke down with it.
+            pass
+        return reply
+
+    def _apply_beacon_mode(self, reply) -> None:
+        """Shrinks PIME's own candidate window to a bare position marker.
+
+        The out-of-process window has no way to learn where the caret is: the
+        rectangle exists only inside a TSF edit session in the client process
+        and no protocol field carries it. PIME's own window already knows,
+        because the signed DLL moves it to the composition rectangle, and it
+        does so regardless of how many candidates there are. Emptying the list
+        therefore leaves a correctly positioned marker a few pixels wide, which
+        the helper anchors to and covers.
+
+        Only the value on the wire is rewritten. ``self.candidateList`` keeps
+        the real page so ranking, paging and selection are untouched, and the
+        mirror still sends the true list to the helper.
+
+        This is gated on proof that the helper is alive. Without it the real
+        list would exist nowhere and the user would face an empty box.
+        """
+        if not self.candidate_ui.beacon_ready:
+            return
+        if not self.showCandidates or "candidateList" not in reply:
+            return
+        if not reply["candidateList"]:
+            return
+        reply["candidateList"] = [" "]
+        # A cursor past the end of the shrunken list has nothing to point at.
+        reply["candidateCursor"] = 0
+
+    def setCandidateList(self, candidates):
+        super().setCandidateList(candidates)
+        self._mirror_candidates()
+
+    def setShowCandidates(self, show):
+        super().setShowCandidates(show)
+        self._mirror_candidates()
+
+    def setCandidateCursor(self, pos):
+        super().setCandidateCursor(pos)
+        self._mirror_candidates()
+
+    @property
+    def provisional(self) -> bool:
+        """Compatibility name used by the smoke test and old diagnostics."""
+        return bool(self.segments) and not self.session.preedit
+
+    def onActivate(self):
+        super().onActivate()
+        # Reset our field-local Shift toggle, but respect the keyboard-open
+        # state supplied by TSF. Games and secure/custom controls may
+        # deliberately close their input context; forcing it open here can
+        # create an open/close feedback loop with the application.
+        self._reset_internal_chinese_mode()
+        # Each page exposes exactly ten numeric selection keys. The native UI
+        # fills its two columns from top to bottom: 1-5 on the left and 6-0 on
+        # the right. Keeping the native list and label string the same length
+        # prevents PIME from
+        # reading past the labels and painting garbage characters.
+        # Connect before the user can compose anything. Beacon mode needs a
+        # live connection, so without this the first candidate page of every
+        # session is drawn by PIME's own window instead.
+        try:
+            self.candidate_ui.warm_up()
+        except Exception:
+            pass
+        self.setSelKeys(CANDIDATE_SELECTION_LABELS)
+        self.customizeUI(
+            candFontName="Microsoft JhengHei UI",
+            candFontSize=16,
+            candPerRow=CANDIDATES_PER_ROW,
+            candUseCursor=True,
+        )
+        # Ask TSF itself to watch for a Shift release. Preserved keys travel a
+        # different route from ordinary key events, and that route survives
+        # places where the key-up sink does not: console windows, and remote
+        # desktop clients such as AnyDesk that grab the keyboard and forward it
+        # elsewhere. Microsoft Bopomofo switches language fine in exactly those
+        # places, which is the evidence that this route is the one that works.
+        # filterKeyUp stays as the fallback for hosts that never deliver it.
+        try:
+            self.addPreservedKey(VK_SHIFT, TF_MOD_ON_KEYUP, SHIFT_TOGGLE_GUID)
+        except Exception:
+            # An older PIME without preserved-key support must not stop the
+            # input method from loading; the fallback still works there.
+            pass
+
+    def setCommitString(self, text):
+        """所有送出的文字都經過這裡，所以計數只需要掛這一個點。
+
+        程式裡有四處呼叫它（一般提交、直接送出注音、單一候選、游標插入），
+        在四處各插一行計數，遲早會漏掉新增的第五處。
+        """
+        try:
+            self.usage_store.record(text)
+        except Exception:
+            # 統計絕不能擋住送字。壞掉就安靜跳過。
+            pass
+        return super().setCommitString(text)
+
+    def onDeactivate(self):
+        # A persistent Shift toggle is useful inside the current field, but a
+        # newly focused field should always begin in Bopomofo mode.
+        self.english_mode = False
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
+        # The helper draws a topmost window; leaving it up after this profile
+        # goes away would strand it over an unrelated application.
+        try:
+            self.candidate_ui.hide()
+        except Exception:
+            pass
+        # Usage counts are buffered, so the last few commits are still only in
+        # memory when the profile goes away. Write them out here.
+        try:
+            self.usage_store.flush()
+            self.word_usage.flush()
+            self.completion_store.flush()
+            self.pair_store.flush()
+        except Exception:
+            pass
+
+    def onKeyboardStatusChanged(self, opened):
+        self.keyboardOpen = opened
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
+        if opened:
+            self.english_mode = False
+
+    def _reset_internal_chinese_mode(self) -> None:
+        """Reset the field-local mode without overriding the host app."""
+        self.english_mode = False
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
+
+    def filterKeyDown(self, keyEvent):
+        # Never catch up on a Shift press. That press is about to arm a release
+        # of its own, so consuming here made a single tap toggle twice and land
+        # back where it started. Measured: with a release still outstanding, one
+        # tap produced no visible change at all.
+        if self.pending_shift_toggle and not self._is_shift_key(keyEvent.keyCode):
+            # onKeyUp never arrived. Measured inside an AnyDesk session: one
+            # Shift release produces two filterKeyUp calls and no onKeyUp at
+            # all, so the toggle -- which lives in onKeyUp because that is
+            # where a TSF edit session exists -- simply never ran. Catch up
+            # here, on the next key, rather than lose the release.
+            if self.isComposing():
+                # Toggling has to commit the composition, and that needs the
+                # edit session only onKeyDown gets. Claim this key so
+                # onKeyDown runs and can finish the job properly.
+                return True
+            self.pending_shift_toggle = False
+            self.english_mode = not self.english_mode
+        self.last_key_event = keyEvent
+        # A Shift press always restamps the clock, because that clock exists to
+        # time this very press. Only the first key of a chord stamps it
+        # otherwise, so that holding Shift and typing a letter still measures
+        # the Shift.
+        #
+        # The old rule stamped only when the clock was zero, and the clock is
+        # zeroed in filterKeyUp. A key whose release never arrives therefore
+        # froze it: UAC's secure desktop takes the whole desktop away mid-press
+        # without ever sending onDeactivate, so the release is simply lost and
+        # the stale timestamp then failed the 0.5s test for the next real Shift
+        # tap -- the user pressed Shift, nothing happened, and it looked broken.
+        if self._is_shift_key(keyEvent.keyCode) or self.last_key_down_time == 0.0:
+            self.last_key_down_time = time.time()
+        if keyEvent.isKeyDown(VK_MENU):
+            return False
+        # Ahead of the English-mode passthrough on purpose: Ctrl punctuation is
+        # meant to work in both modes.
+        if self._ctrl_punctuation(keyEvent) is not None:
+            return True
+        if keyEvent.isKeyDown(VK_CONTROL):
+            return self.showCandidates and keyEvent.keyCode == VK_PRIOR
+        if self.english_mode:
+            return False
+        if self._numpad_text(keyEvent) is not None:
+            return True
+        # 只在有提示時才認領 Tab。沒有提示時 Tab 是應用程式的（表單換欄、程式碼
+        # 縮排），認領了就會把它吃掉。Shift+Tab 永遠交給應用程式。
+        if self._accepts_completion(keyEvent):
+            return True
+        if self.showCandidates and self._candidate_number(keyEvent) is not None:
+            return True
+        if self._temporary_english_letter(keyEvent) is not None:
+            return True
+        if self._shift_ascii(keyEvent) is not None:
+            return True
+        if keyEvent.keyCode == VK_SPACE:
+            return self.isComposing()
+        if self.showCandidates and keyEvent.keyCode in (
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+            VK_PRIOR,
+            VK_NEXT,
+        ):
+            return True
+        if keyEvent.keyCode == VK_DOWN:
+            return self._has_candidate_target()
+        if keyEvent.keyCode in (VK_LEFT, VK_RIGHT, VK_HOME, VK_END):
+            return bool(self.segments) and not self.session.preedit
+        if keyEvent.keyCode in (VK_RETURN, VK_BACK, VK_ESCAPE, VK_DELETE):
+            return self.isComposing()
+        if symbol_for_event(keyEvent.keyCode, keyEvent.charCode) is not None:
+            return True
+        # A key carrying no Bopomofo is ours only while something is being
+        # composed. With an empty buffer the application receives it in the
+        # right place already, so claiming it would change behaviour for no
+        # gain.
+        return self.isComposing() and self._unmapped_ascii(keyEvent) is not None
+
+    def onKeyDown(self, keyEvent):
+        if self.pending_shift_toggle:
+            # The release filterKeyDown deferred here because a composition
+            # was open. This callback has the edit session, so the toggle can
+            # commit before the key that arrived is handled in the new mode.
+            self.pending_shift_toggle = False
+            self._toggle_language_mode()
+        # Mirrors filterKeyDown: ahead of the English-mode passthrough so the
+        # Ctrl punctuation shortcuts work in both modes.
+        ctrl_punctuation = self._ctrl_punctuation(keyEvent)
+        if ctrl_punctuation is not None:
+            self._emit_punctuation(ctrl_punctuation)
+            return True
+        if self.english_mode:
+            return False
+        numpad_text = self._numpad_text(keyEvent)
+        if numpad_text is not None:
+            self._emit_direct_text(numpad_text)
+            return True
+        if self._accepts_completion(keyEvent):
+            self._accept_completion()
+            return True
+        if (
+            self.showCandidates
+            and keyEvent.isKeyDown(VK_CONTROL)
+            and keyEvent.keyCode == VK_PRIOR
+        ):
+            self._pin_highlighted_candidate()
+            return True
+
+        candidate_number = self._candidate_number(keyEvent)
+        if self.showCandidates and candidate_number is not None:
+            self._choose_highlighted_candidate(candidate_number)
+            return True
+
+        english_letter = self._temporary_english_letter(keyEvent)
+        if english_letter is not None:
+            self._emit_temporary_english(english_letter)
+            return True
+
+        shifted_ascii = self._shift_ascii(keyEvent)
+        if shifted_ascii is not None:
+            self._emit_punctuation(shifted_ascii)
+            return True
+
+        if keyEvent.keyCode == VK_DOWN and not self.showCandidates:
+            if not self._has_candidate_target():
+                return False
+            # The menu must never reveal a better default that the editable
+            # composition has not already adopted. Synchronize through the
+            # same phrase ranking source before presenting alternatives.
+            self._apply_phrase_ranking()
+            self.candidate_choices = self._build_candidate_choices()
+            candidates, selected = self._candidate_target()
+            if not candidates:
+                return False
+            self.candidate_page = 0
+            visible = self._visible_candidates(candidates)
+            self.setCandidateList(visible)
+            self.setCandidateCursor(min(selected, len(visible) - 1))
+            self.setShowCandidates(True)
+            self._render_buffer(keep_candidates=True)
+            return True
+
+        if self.showCandidates and keyEvent.keyCode in (
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+            VK_PRIOR,
+            VK_NEXT,
+        ):
+            self._navigate_candidate_menu(keyEvent.keyCode)
+            return True
+
+        if self.showCandidates and keyEvent.keyCode == VK_RETURN:
+            self._choose_highlighted_candidate(self.candidateCursor)
+            return True
+
+        if keyEvent.keyCode in (VK_LEFT, VK_RIGHT):
+            if not self.segments or self.session.preedit:
+                return False
+            if self.focus_index is None:
+                self.focus_index = len(self.segments) - 1
+            delta = -1 if keyEvent.keyCode == VK_LEFT else 1
+            self.focus_index = max(
+                -1, min(len(self.segments) - 1, self.focus_index + delta)
+            )
+            self._render_buffer()
+            return True
+
+        if keyEvent.keyCode in (VK_HOME, VK_END):
+            if not self.segments or self.session.preedit:
+                return False
+            self.focus_index = (
+                -1 if keyEvent.keyCode == VK_HOME else len(self.segments) - 1
+            )
+            self._render_buffer()
+            return True
+
+        if keyEvent.keyCode == VK_SPACE:
+            if not self.isComposing():
+                return False
+            if self.session.preedit:
+                if self.reading_open and self.session.candidates:
+                    if self._is_literal_bopomofo(self.session.candidates[0]):
+                        self._emit_or_buffer_literal(self.session.candidates[0])
+                        return True
+                    self._accept_active_candidate(0)
+                    return True
+                # Space supplies the implicit first tone. Do not decide from
+                # the symbol's slot alone: several symbols classed as initials
+                # are also complete Mandarin syllables (ㄙ→司/思, ㄓ→之/知,
+                # ㄔ→吃, ㄕ→師, ㄗ→資, ...). The dictionary is the source of
+                # truth; only a reading with no Chinese candidate falls back
+                # to literal Zhuyin.
+                literal = self.session.preedit
+                event = self.session.input_symbol("ˉ")
+                if event.kind is EventKind.BELL and self.session.preedit:
+                    # A first tone the session refuses outright. The raw
+                    # Zhuyin is what the user asked for.
+                    self._emit_or_buffer_literal(self.session.preedit)
+                    return True
+                if self.session.candidates and self._is_literal_bopomofo(
+                    self.session.candidates[0]
+                ):
+                    # Space supplied the tone and the dictionary ranked the raw
+                    # Zhuyin first, which is it saying this reading has no real
+                    # Chinese syllable. Emit it on the space itself, as
+                    # Microsoft Bopomofo does -- that is what makes ㄏ+space
+                    # repeatable at typing speed. A menu here cost a keystroke
+                    # and swallowed input: with it open, retyping ㄏ only
+                    # replaced the initial with itself, so ㄏ空ㄏ空ㄏ空 produced
+                    # a single ㄏ.
+                    #
+                    # Rare Han characters trailing the literal (ㄑ→胠, ㄟ→欸,
+                    # ㄦ→児) do not change this. The menu existed to stop one of
+                    # those winning by accident, and emitting the literal serves
+                    # that better than offering them. They lose their route in
+                    # through this key, which is the accepted cost of ㄏ, ㄑ and
+                    # ㄦ all behaving alike.
+                    #
+                    # This lives here rather than in _handle_session_event
+                    # because a tone the user typed explicitly is a different
+                    # act: ㄢ˙ also has only the literal, and its menu is how
+                    # Microsoft lets a deliberate phonetic spelling be chosen.
+                    self._emit_or_buffer_literal(self.session.candidates[0])
+                    return True
+                self._handle_session_event(event)
+                return True
+            self._commit_buffer(" ")
+            return True
+
+        if keyEvent.keyCode == VK_ESCAPE:
+            if self.showCandidates:
+                self.setShowCandidates(False)
+                self._render_buffer()
+            elif self.completion is not None:
+                # 有提示時，Esc 先收掉提示，不要順手清掉整段組字區。想拒絕提示
+                # 的人按 Esc 是本能，那一下不該賠上打了一半的句子。
+                self.completion_dismissed = self._completion_key(self.completion)
+                self._render_buffer()
+            else:
+                self._clear_all()
+                self._render_buffer()
+            return True
+
+        if keyEvent.keyCode == VK_BACK:
+            if not self.isComposing():
+                return False
+            if self.session.preedit:
+                event = self.session.backspace()
+                self.reading_open = False
+                self._render_event(event)
+                return True
+            if self.segments:
+                index = (
+                    self.focus_index
+                    if self.focus_index is not None
+                    else len(self.segments) - 1
+                )
+                if index < 0:
+                    self._bell("已經在文字開頭")
+                    return True
+                self.segments.pop(index)
+                # Keep the deletion gap as the insertion point for the next
+                # syllable instead of appending it at the far right.
+                self.replacement_index = index
+                self.reading_open = False
+                self.focus_index = index - 1 if self.segments else None
+                self._apply_phrase_ranking()
+                self._render_buffer()
+                return True
+            return False
+
+        if keyEvent.keyCode == VK_DELETE:
+            if not self.isComposing():
+                return False
+            # 刪游標右邊那一格。游標畫在 focus_index 之後，所以右邊是它 +1。
+            #
+            # 沒有這一段的時候 Del 根本沒被認領，按鍵直接交給應用程式：畫面上
+            # 的字消失了，而輸入法的 segments 一格都沒少。下一次重繪就把它畫
+            # 回來——使用者看到的是「刪掉的字又自己跑出來」。
+            index = (
+                self.focus_index + 1 if self.focus_index is not None else len(self.segments)
+            )
+            if not 0 <= index < len(self.segments):
+                self._bell("游標右邊沒有可以刪除的文字")
+                return True
+            self.segments.pop(index)
+            # 跟 Backspace 一樣，把缺口留成下一個注音的插入點，不要讓它跑到最右邊。
+            self.replacement_index = index
+            self.reading_open = False
+            if not self.segments:
+                self.focus_index = None
+            else:
+                self.focus_index = min(self.focus_index or 0, len(self.segments) - 1)
+            self._apply_phrase_ranking()
+            self._render_buffer()
+            return True
+
+        if keyEvent.keyCode == VK_RETURN:
+            if not self.isComposing():
+                return False
+            if self.session.preedit:
+                if self.session.candidates:
+                    self._accept_active_candidate(0)
+                else:
+                    self._bell("注音尚未完整")
+                    return True
+            self._commit_buffer()
+            return True
+
+        symbol = symbol_for_event(keyEvent.keyCode, keyEvent.charCode)
+        if symbol is not None:
+            repeating = self.held_key_code == keyEvent.keyCode
+            self.held_key_code = keyEvent.keyCode
+            carry = self._carry_into_new_syllable(symbol, repeating)
+            if carry is not None:
+                self._close_syllable_before(carry)
+            if symbol in TONES and not self.session.preedit:
+                self._emit_or_buffer_literal(symbol)
+                return True
+            # Typing follows the caret. This used to force the caret back to
+            # the end unless Backspace had left an explicit gap, so moving left
+            # and typing without deleting appended instead of inserting:
+            # 我們|好 became 我們好大. focus_index already tracks the caret
+            # after arrow keys, candidate selection and each insertion, so
+            # there is nothing here to correct.
+            event = self.session.input_symbol(symbol)
+            self.reading_open = False
+            self._handle_session_event(event)
+            return True
+
+        unmapped = self._unmapped_ascii(keyEvent)
+        if unmapped is not None and self.isComposing():
+            self._emit_or_buffer_literal(unmapped)
+            return True
+        return False
+
+    def filterKeyUp(self, keyEvent):
+        if self.held_key_code == keyEvent.keyCode:
+            self.held_key_code = None
+        if self.shift_preserved_key_seen:
+            # TSF is reporting Shift releases as a preserved key, so handling
+            # them here as well would cancel out. TSF is documented to consume
+            # a preserved key rather than pass it to the key sink, but this
+            # does not depend on that being true everywhere.
+            self.last_key_down_time = 0.0
+            return False
+        if (
+            self.last_key_event is not None
+            and self._is_shift_key(self.last_key_event.keyCode)
+            and self._is_shift_key(keyEvent.keyCode)
+            and self.last_key_down_time
+            and time.time() - self.last_key_down_time < 0.5
+        ):
+            # Committing a composition from filterKeyUp races the next key:
+            # this callback has no TSF edit session.  Ask PIME for onKeyUp and
+            # perform the state change there instead.
+            self.pending_shift_toggle = True
+            self.last_key_down_time = 0.0
+            return True
+        self.last_key_down_time = 0.0
+        return False
+
+    def onKeyUp(self, keyEvent):
+        if self.pending_shift_toggle and self._is_shift_key(keyEvent.keyCode):
+            self.pending_shift_toggle = False
+            self._toggle_language_mode()
+            return True
+        return False
+
+    def onPreservedKey(self, guid):
+        """TSF reporting the Shift release it was asked to watch for.
+
+        This is the route that keeps working inside console windows and remote
+        desktop clients, where the key-up sink does not reach us.
+        """
+        if guid.lower() != SHIFT_TOGGLE_GUID:
+            return False
+        self.shift_preserved_key_seen = True
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
+        self._toggle_language_mode()
+        return True
+
+    @staticmethod
+    def _is_shift_key(key_code: int) -> bool:
+        return key_code in (VK_SHIFT, 0xA0, 0xA1)
+
+    def _toggle_language_mode(self) -> None:
+        if self.session.preedit:
+            # Microsoft Bopomofo cancels an unfinished reading when a short
+            # Shift press switches language mode.  Never leave half a reading
+            # stranded while English keys are passed through to the app.
+            self.session.clear()
+            self.replacement_index = None
+            self.reading_open = False
+            self._render_buffer()
+        if self.segments:
+            self._commit_buffer()
+        self.english_mode = not self.english_mode
+
+    def onCompositionTerminated(self, forced):
+        super().onCompositionTerminated(forced)
+        self._clear_all()
+        if forced:
+            # TSF uses forced termination when focus moves to another edit
+            # context. Reset our local toggle, but never fight an application
+            # that intentionally disabled its IME context.
+            self._reset_internal_chinese_mode()
+
+    def _candidate_number(self, keyEvent) -> int | None:
+        # The right-hand numeric keypad is text input, never a candidate key.
+        if keyEvent.keyCode in NUMPAD_TEXT:
+            return None
+        if 0x31 <= keyEvent.keyCode <= 0x39:
+            return keyEvent.keyCode - 0x31
+        if keyEvent.keyCode == 0x30:
+            return 9
+        if ord("1") <= keyEvent.charCode <= ord("9"):
+            return keyEvent.charCode - ord("1")
+        if keyEvent.charCode == ord("0"):
+            return 9
+        return None
+
+    @staticmethod
+    def _numpad_text(keyEvent) -> str | None:
+        # Use the physical virtual-key code so NumPad decimal remains a dot
+        # even when PIME supplies no charCode or the Bopomofo keymap sees it.
+        return NUMPAD_TEXT.get(keyEvent.keyCode)
+
+    @staticmethod
+    def _shift_held(keyEvent) -> bool:
+        return any(
+            keyEvent.isKeyDown(code) for code in (VK_SHIFT, 0xA0, 0xA1)
+        )
+
+    def _ctrl_punctuation(self, keyEvent) -> str | None:
+        """Chinese punctuation, following Microsoft Bopomofo's Ctrl convention.
+
+        Callers must consult this before any English-mode passthrough: these
+        shortcuts are meant to work without switching modes.
+        """
+        if not keyEvent.isKeyDown(VK_CONTROL):
+            return None
+        return CTRL_PUNCTUATION.get(
+            (keyEvent.keyCode, self._shift_held(keyEvent))
+        )
+
+    def _shift_ascii(self, keyEvent) -> str | None:
+        """The plain ASCII character a shifted non-letter key stands for.
+
+        Emitted here rather than passed through to the application, because a
+        pending composition has to commit first; letting the raw character
+        reach the application while an uncommitted buffer is still displayed
+        would insert it in the wrong place.
+
+        Letters are excluded: Shift+A-Z is the separate temporary-English
+        interaction, which emits one English letter without changing mode.
+        """
+        if not self._shift_held(keyEvent):
+            return None
+        if 0x41 <= keyEvent.keyCode <= 0x5A:
+            return None
+        # charCode already reflects the active keyboard layout, so it is
+        # preferred; the table only covers hosts that supply none.
+        if 0x20 <= keyEvent.charCode <= 0x7E:
+            return chr(keyEvent.charCode)
+        return SHIFTED_ASCII_FALLBACK.get(keyEvent.keyCode)
+
+    def _unmapped_ascii(self, keyEvent) -> str | None:
+        """The character on a key that carries no Bopomofo symbol.
+
+        Six keys on a standard board have no Bopomofo on them -- ``'``, ``=``,
+        ``[``, ``]``, ``\\`` and ``` ` ``` -- and a custom layout can free up
+        more, so the set is derived rather than listed.
+
+        Left unclaimed, these fall through to the application while the
+        composition is still on screen, and the character lands after the whole
+        buffer instead of at the caret: typing ``'`` at 我們|好 put it at the
+        far right rather than between 們 and 好.
+
+        That is the reasoning ``_shift_ascii`` already documents. It was only
+        ever applied to the shifted half, which is why ``Shift+'`` inserted a
+        quotation mark at the caret correctly while a bare ``'`` did not.
+        """
+        if self._shift_held(keyEvent):
+            return None
+        if symbol_for_event(keyEvent.keyCode, keyEvent.charCode) is not None:
+            return None
+        # charCode already reflects the active keyboard layout. No fallback
+        # table here on purpose: without a charCode there is no way to know
+        # what an unmapped key prints, and guessing would type the wrong
+        # character rather than the nothing it types today.
+        if 0x20 <= keyEvent.charCode <= 0x7E:
+            return chr(keyEvent.charCode)
+        return None
+
+    def _temporary_english_letter(self, keyEvent) -> str | None:
+        """Return the ASCII letter produced by Shift+A-Z.
+
+        A standalone Shift press still toggles Chinese/English mode.  Holding
+        Shift while pressing a letter is a separate, protected interaction:
+        it emits one temporary English letter without changing modes.
+
+        The case follows the keyboard rather than being forced to uppercase.
+        Shift inverts Caps Lock everywhere else in Windows, so with Caps Lock
+        on, Shift+A must produce a lowercase letter; always returning
+        uppercase made this the one place where that stopped being true.
+        """
+        if not self._shift_held(keyEvent):
+            return None
+        if not (0x41 <= keyEvent.keyCode <= 0x5A):
+            return None
+        # charCode is what Windows already resolved from the full keyboard
+        # state, so it honours Caps Lock and non-US layouts for free.
+        if 0x41 <= keyEvent.charCode <= 0x5A or 0x61 <= keyEvent.charCode <= 0x7A:
+            return chr(keyEvent.charCode)
+        letter = chr(keyEvent.keyCode)
+        return letter.lower() if keyEvent.isKeyToggled(VK_CAPITAL) else letter
+
+    def _emit_temporary_english(self, letter: str) -> None:
+        """Replace an unfinished reading with one temporary ASCII letter."""
+        self._emit_direct_text(letter)
+
+    def _emit_punctuation(self, punctuation: str) -> None:
+        """Replace an unfinished reading with the requested punctuation."""
+        self._emit_direct_text(punctuation)
+
+    def _emit_or_buffer_literal(self, text: str) -> None:
+        """Keep literal Bopomofo inside an existing editable composition."""
+        if self.segments:
+            self._buffer_literal_text(text)
+        else:
+            self._emit_direct_text(text)
+
+    def _buffer_literal_text(
+        self, text: str, start: int | None = None, end: int | None = None
+    ) -> None:
+        """Insert protected literal symbols without committing other text.
+
+        One buffer segment is kept per Unicode symbol so readings, protection
+        masks, and rendered text remain aligned even for a spelling such as
+        ㄢˊ. Literal segments are locked because phrase ranking must never
+        silently turn a deliberately selected phonetic spelling into Hanzi.
+        """
+        if not text:
+            return
+        if start is None:
+            if self.replacement_index is not None:
+                start = self.replacement_index
+            elif self.focus_index is not None:
+                start = self.focus_index + 1
+            else:
+                start = len(self.segments)
+        if end is None:
+            end = start
+        literal_segments = [
+            BufferedSyllable(
+                reading=character,
+                candidates=[character],
+                locked=True,
+            )
+            for character in text
+        ]
+        self.segments[start:end] = literal_segments
+        self.session.clear()
+        self.replacement_index = None
+        self.reading_open = False
+        self.focus_index = start + len(literal_segments) - 1
+        self._render_buffer()
+
+    def _emit_direct_text(self, text: str) -> None:
+        """Insert non-Bopomofo text at the active caret and finish composition."""
+        if self.replacement_index is not None:
+            insertion = self.replacement_index
+        elif self.focus_index is not None:
+            insertion = self.focus_index + 1
+        else:
+            insertion = len(self.segments)
+
+        # A partial syllable is replaced, not committed or allowed to move the
+        # direct character to another edge of the composition.
+        if self.session.preedit:
+            self.session.clear()
+            self.reading_open = False
+
+        if self.segments:
+            left = "".join(segment.text for segment in self.segments[:insertion])
+            right = "".join(segment.text for segment in self.segments[insertion:])
+            self.setCommitString(left + text + right)
+            self._clear_all()
+            self.setCompositionString("")
+            self.setCompositionCursor(0)
+            return
+
+        self._clear_all()
+        self.setCompositionString("")
+        self.setCompositionCursor(0)
+        self.setCommitString(text)
+
+    def _has_candidate_target(self) -> bool:
+        if self.reading_open and self.session.candidates:
+            return True
+        index = self._candidate_segment_index()
+        return index is not None and bool(self.segments[index].candidates)
+
+    def _candidate_segment_index(self) -> int | None:
+        if self.focus_index is None or not self.segments:
+            return None
+        # The caret is rendered after focus_index.  Microsoft Bopomofo edits
+        # the character to its right; at the end, keep the final character as
+        # a convenient fallback target.
+        right_index = self.focus_index + 1
+        if 0 <= right_index < len(self.segments):
+            return right_index
+        if self.focus_index == len(self.segments) - 1:
+            return self.focus_index
+        return None
+
+    def _candidate_target(self) -> tuple[list[str], int]:
+        if self.reading_open and self.session.candidates:
+            return self.session.candidates, 0
+        if self.candidate_choices:
+            return [choice.text for choice in self.candidate_choices], 0
+        index = self._candidate_segment_index()
+        if index is None:
+            return [], 0
+        segment = self.segments[index]
+        return segment.candidates, segment.selected
+
+    def _candidate_phrase_spans(self, target: int) -> list[tuple[int, int]]:
+        """Return longest-first phrase spans at the caret's edit side."""
+        count = len(self.segments)
+        spans: list[tuple[int, int]] = []
+        max_width = min(MAX_PHRASE_LENGTH, count)
+        if self.focus_index == count - 1:
+            # At the end of the composition, the last character is only a
+            # fallback target. Offer words ending there, including the whole
+            # composition, from longest to shortest.
+            for width in range(max_width, 1, -1):
+                spans.append((count - width, count))
+        else:
+            # Elsewhere the editable character is to the right of the caret,
+            # so words begin at that character, matching Microsoft Bopomofo.
+            max_right_width = min(max_width, count - target)
+            for width in range(max_right_width, 1, -1):
+                spans.append((target, target + width))
+        return spans
+
+    def _build_candidate_choices(self) -> list[CandidateChoice]:
+        target = self._candidate_segment_index()
+        if target is None:
+            return []
+
+        phrase_choices: list[CandidateChoice] = []
+        displayed: set[str] = set()
+        for start, end in self._candidate_phrase_spans(target):
+            current_text = "".join(
+                segment.text for segment in self.segments[start:end]
+            )
+            for phrase in self._ranked_phrase_options(start, end):
+                # Keep exactly one whole-buffer choice even when automatic
+                # ranking has already adopted it.  This preserves sentence
+                # selection/confirmation in the candidate editor.  Shorter
+                # no-op spans are still noise: without this distinction a
+                # long composition fills the menu with the sentence, minus
+                # one character, minus two characters, and so on.
+                whole_buffer = start == 0 and end == len(self.segments)
+                if (
+                    len(phrase) != end - start
+                    or (phrase == current_text and not whole_buffer)
+                    or phrase in displayed
+                ):
+                    continue
+                phrase_choices.append(CandidateChoice(phrase, start, end))
+                displayed.add(phrase)
+                if len(phrase_choices) >= MAX_PHRASE_CHOICES:
+                    break
+            if len(phrase_choices) >= MAX_PHRASE_CHOICES:
+                break
+
+        segment = self.segments[target]
+        single_choices: list[CandidateChoice] = []
+        for candidate in segment.candidates:
+            if candidate in displayed:
+                continue
+            single_choices.append(CandidateChoice(candidate, target, target + 1))
+            displayed.add(candidate)
+            if len(single_choices) >= self.session.max_candidates:
+                break
+
+        # At the end, sentence/word candidates remain first for whole-sentence
+        # confirmation. After the caret is moved into the composition, the
+        # user is explicitly editing the character to its right: put that
+        # character's candidates first so pressing 1 cannot accidentally lock
+        # the entire remaining sentence. Keep three phrase choices on page one
+        # so word-level editing remains one key away.
+        editing_inside = (
+            self.focus_index is not None
+            and self.focus_index < len(self.segments) - 1
+        )
+        if editing_inside:
+            front_phrase_count = min(3, len(phrase_choices))
+            front_single_count = CANDIDATE_PAGE_SIZE - front_phrase_count
+            choices = (
+                single_choices[:front_single_count]
+                + phrase_choices[:front_phrase_count]
+                + single_choices[front_single_count:]
+                + phrase_choices[front_phrase_count:]
+            )
+        else:
+            front_phrases = phrase_choices[:3]
+            front_single_count = CANDIDATE_PAGE_SIZE - len(front_phrases)
+            choices = (
+                front_phrases
+                + single_choices[:front_single_count]
+                + phrase_choices[len(front_phrases) :]
+                + single_choices[front_single_count:]
+            )
+        # A literal Zhuyin spelling must never disappear onto page two while
+        # editing an uncommitted sentence. Keep it within the first four
+        # positions without displacing the highest-ranked Chinese choice.
+        literal_index = next(
+            (
+                index
+                for index, choice in enumerate(choices)
+                if choice.width == 1 and self._is_literal_bopomofo(choice.text)
+            ),
+            None,
+        )
+        if literal_index is not None and literal_index > 3:
+            literal_choice = choices.pop(literal_index)
+            choices.insert(3, literal_choice)
+        return choices[: self.session.max_candidates]
+
+    def _visible_candidates(self, candidates: list[str]) -> list[str]:
+        start = self.candidate_page * CANDIDATE_PAGE_SIZE
+        return candidates[start : start + CANDIDATE_PAGE_SIZE]
+
+    def _absolute_candidate_index(self, page_index: int) -> int:
+        return self.candidate_page * CANDIDATE_PAGE_SIZE + page_index
+
+    @staticmethod
+    def _is_literal_bopomofo(text: str) -> bool:
+        return bool(text) and all(character in BOPOMOFO_TEXT for character in text)
+
+    def _navigate_candidate_menu(self, key_code: int) -> None:
+        """Navigate a ten-item, two-column page without letter labels.
+
+        The window paints a vertical-first grid: labels 1-5 run down the left
+        column and 6-0 down the right, so Right/Left hop between the columns
+        of the same row, as in Microsoft Bopomofo's expanded grid. They turn
+        the page only when leaving the grid at its outer column, keeping the
+        row. PageDown/PageUp always turn pages and land on the first cell.
+        Down/Up walk the page linearly and roll over at its edges.
+        """
+        candidates, _ = self._candidate_target()
+        if not candidates:
+            return
+        visible = self._visible_candidates(candidates)
+        cursor = min(self.candidateCursor, len(visible) - 1)
+        column_height = CANDIDATE_PAGE_SIZE // 2
+
+        last_page = max(0, (len(candidates) - 1) // CANDIDATE_PAGE_SIZE)
+        target = cursor
+        if key_code == VK_RIGHT:
+            if cursor < column_height and cursor + column_height < len(visible):
+                # Same row, right column: 1 hops to 6 instead of paging.
+                target = cursor + column_height
+            elif self.candidate_page < last_page:
+                self.candidate_page += 1
+                visible = self._visible_candidates(candidates)
+                # Landing from the right column keeps the row on the new page.
+                target = cursor - column_height if cursor >= column_height else cursor
+                self.setCandidateList(visible)
+        elif key_code == VK_LEFT:
+            if cursor >= column_height:
+                target = cursor - column_height
+            elif self.candidate_page > 0:
+                self.candidate_page -= 1
+                visible = self._visible_candidates(candidates)
+                # Pages before the last are always full, so the same row of
+                # the right column exists.
+                target = cursor + column_height
+                self.setCandidateList(visible)
+        elif key_code == VK_NEXT:
+            if self.candidate_page < last_page:
+                self.candidate_page += 1
+                visible = self._visible_candidates(candidates)
+                target = 0
+                self.setCandidateList(visible)
+        elif key_code == VK_PRIOR:
+            if self.candidate_page > 0:
+                self.candidate_page -= 1
+                visible = self._visible_candidates(candidates)
+                target = 0
+                self.setCandidateList(visible)
+        elif key_code == VK_DOWN:
+            if cursor + 1 < len(visible):
+                target = cursor + 1
+            elif self.candidate_page < last_page:
+                self.candidate_page += 1
+                visible = self._visible_candidates(candidates)
+                target = 0
+                self.setCandidateList(visible)
+        elif key_code == VK_UP:
+            if cursor > 0:
+                target = cursor - 1
+            elif self.candidate_page > 0:
+                self.candidate_page -= 1
+                visible = self._visible_candidates(candidates)
+                target = len(visible) - 1
+                self.setCandidateList(visible)
+        self.setCandidateCursor(max(0, min(len(visible) - 1, target)))
+        self._render_buffer(keep_candidates=True)
+
+    def _choose_highlighted_candidate(self, index: int) -> None:
+        candidates, _ = self._candidate_target()
+        index = self._absolute_candidate_index(index)
+        if index < 0 or index >= len(candidates):
+            self._bell("沒有這個候選字")
+            return
+        if self.reading_open and self.session.candidates:
+            selected = candidates[index]
+            if self._is_literal_bopomofo(selected):
+                self._emit_or_buffer_literal(selected)
+                return
+            self.feedback_store.record(
+                [self.session.preedit], candidates[0], selected
+            )
+            self.session.pins.pin(self.session.preedit, selected)
+            self.session.refresh_candidates()
+            self._accept_active_candidate(0, advance_focus=True)
+            return
+        if not self.candidate_choices:
+            return
+        self._apply_candidate_choice(self.candidate_choices[index])
+        self.setShowCandidates(False)
+        self._render_buffer()
+
+    def _apply_candidate_choice(self, choice: CandidateChoice) -> None:
+        if self._is_literal_bopomofo(choice.text):
+            if choice.start == 0 and choice.end == len(self.segments):
+                # Preserve the established standalone behavior: choosing raw
+                # Zhuyin with no surrounding editable text commits it at once.
+                self.setCommitString(choice.text)
+                self._clear_all()
+                self.setCompositionString("")
+                self.setCompositionCursor(0)
+            else:
+                self._buffer_literal_text(choice.text, choice.start, choice.end)
+            return
+        readings = [
+            segment.reading for segment in self.segments[choice.start : choice.end]
+        ]
+        converted = "".join(
+            segment.text for segment in self.segments[choice.start : choice.end]
+        )
+        self.feedback_store.record(readings, converted, choice.text)
+        self._forget_conflicting_phrases(choice.start, choice.end, choice.text)
+        if choice.width == 1:
+            self.session.pins.pin(readings[0], choice.text)
+        else:
+            self.phrase_store.learn(readings, choice.text)
+            # 選字是使用者最明確的表態，連同左鄰字一起記下來。
+            self._learn_context(choice.start, choice.end, choice.text)
+        for segment, selected in zip(
+            self.segments[choice.start : choice.end], choice.text
+        ):
+            segment.candidates = list(
+                dict.fromkeys([selected] + segment.candidates)
+            )[: self.session.max_candidates]
+            segment.selected = 0
+            segment.locked = True
+            # 親手選的會蓋過先前自動比對的軟鎖，變成硬鎖。
+            segment.auto_locked = False
+            segment.user_corrected = True
+        # Move past the chosen word. The next character to the right becomes
+        # the next edit target, just like a single-character selection.
+        self.focus_index = choice.end - 1
+
+    def _pin_highlighted_candidate(self) -> None:
+        candidates, _ = self._candidate_target()
+        index = self._absolute_candidate_index(self.candidateCursor)
+        if index < 0 or index >= len(candidates):
+            self._bell("沒有可固定的候選字")
+            return
+        selected = candidates[index]
+        if self.reading_open and self.session.candidates:
+            self.feedback_store.record(
+                [self.session.preedit], self.session.candidates[0], selected
+            )
+            self.session.pins.pin(self.session.preedit, selected)
+            self.session.refresh_candidates()
+        else:
+            if not self.candidate_choices:
+                self._bell("沒有可固定的候選字")
+                return
+            choice = self.candidate_choices[index]
+            self._apply_candidate_choice(choice)
+            self.candidate_choices = [choice] + [
+                candidate
+                for offset, candidate in enumerate(self.candidate_choices)
+                if offset != index
+            ]
+        self.candidate_page = 0
+        self.setCandidateCursor(0)
+        self._render_buffer(keep_candidates=True)
+        self.showMessage("已固定為這組注音的第一候選", 2)
+
+    def _handle_session_event(self, event: Event) -> None:
+        if event.kind is EventKind.UPDATED and self.session.candidates:
+            # libchewing can append extremely rare Han characters even for a
+            # symbol that is not a normal standalone syllable (for example a
+            # lone ㄑ). Its ranked first candidate is the reliable boundary:
+            # Chinese first means auto-accept it; literal Zhuyin first means
+            # show the menu and do not let an obscure tail candidate win.
+            if self._is_literal_bopomofo(self.session.candidates[0]):
+                self.reading_open = True
+                self.candidate_page = 0
+                self.setCandidateList(
+                    self._visible_candidates(self.session.candidates)
+                )
+                self.setCandidateCursor(0)
+                self.setShowCandidates(True)
+                self._render_buffer(keep_candidates=True)
+                return
+            self._accept_active_candidate(0)
+            return
+        self._render_event(event)
+
+    def _accept_active_candidate(self, index: int, advance_focus: bool = False) -> None:
+        if not self.session.candidates or not 0 <= index < len(self.session.candidates):
+            self._bell("沒有這個候選字")
+            return
+        reading = self.session.preedit
+        segment = BufferedSyllable(
+            reading=reading,
+            candidates=list(self.session.candidates),
+            selected=index,
+            # A stored single-character preference remains candidate zero for
+            # isolated input, but must not become a permanent context lock.
+            # Otherwise an old 仙/不 preference blocks the reliable phrase
+            # correction 你先開始下一步吧. A choice made explicitly in this
+            # composition still arrives with advance_focus=True and is locked.
+            locked=advance_focus,
+            user_corrected=advance_focus,
+        )
+        # The caret has to decide where this goes. Only Backspace used to be
+        # honoured here, so moving left and typing without deleting appended to
+        # the end instead: 我們好 with the caret at 我們|好 became 我們好大.
+        # focus_index + 1 is the caret, and it holds -1 when the caret sits
+        # before the first segment, which inserts at the front.
+        # _buffer_literal_text already resolved the position this way.
+        if self.replacement_index is not None:
+            insertion = self.replacement_index
+        elif self.focus_index is not None:
+            insertion = self.focus_index + 1
+        else:
+            insertion = len(self.segments)
+        self.segments.insert(insertion, segment)
+        self.session.clear()
+        self.replacement_index = None
+        self.reading_open = False
+        self.focus_index = insertion
+        if advance_focus and self.focus_index + 1 < len(self.segments):
+            self.focus_index += 1
+        self._apply_phrase_ranking()
+        self.setShowCandidates(False)
+        self._render_buffer()
+
+    def _carry_into_new_syllable(
+        self, symbol: str, repeating: bool = False
+    ) -> list[str] | None:
+        """Whether this symbol starts a new syllable, and what comes with it.
+
+        Returns None to keep editing the current syllable, otherwise the
+        components already typed that belong to the *new* one.
+
+        Two identical key sequences have to be told apart:
+
+            ㄧ ㄒ ㄣ ˋ    -> 信      one syllable, typed out of order
+            ㄧ ㄅ ㄨ ˋ    -> 一步    two syllables, typed straight through
+
+        Both start with a medial and continue with an initial, so the initial
+        cannot be the signal. An earlier version split there and broke
+        out-of-order input, which this user relies on daily.
+
+        The signal is *replacement*. Filling an empty slot is free-order input
+        and always merges. Overwriting a slot that is already filled means the
+        component being overwritten belonged to a syllable the user has already
+        finished: ㄨ landing on the ㄧ of 一 is the moment 一 is revealed to be
+        its own syllable. Two exceptions:
+
+        * Re-typing the slot that was just edited, with a different symbol, is
+          somebody fixing a typo, and keeps editing this syllable — but only
+          when there is something else in the syllable. 一個孤零零的成分本身
+          就是一個字（ㄙ 是「思」、ㄧ 是「一」、ㄢ 是「安」），所以蓋掉它跟
+          「打完了，換下一個字」分不出來，而後者常見得多：打 ㄙ 再打 ㄕ
+          原本會讓 ㄙ 整個消失，「私事」變成「是」、「知識」變成「十」。
+          聲母單獨不成字的情況不必特別處理——ㄅ 拼不出漢字，
+          _close_syllable_before 會自己還原，於是 ㄅ 改成 ㄆ 仍然是改錯字。
+        * Re-typing it with the *same* symbol fixes nothing, so it is not a fix.
+          ㄧ after ㄧ is 一 followed by another syllable (一樣).
+
+        What carries over: components edited after the overwritten slot that
+        sit earlier in the syllable. In 一步 the ㄅ was typed after the ㄧ but
+        belongs in front of it, so 一 commits alone and ㄅ starts the new
+        syllable. In 因為 the ㄣ was typed after the ㄧ and belongs behind it,
+        so 因 commits whole and nothing carries.
+        """
+        slot = slot_for(symbol)
+        if slot is None or slot == "tone":
+            return None
+        if repeating:
+            # 鍵盤自動重複是同一次擊鍵。少了這一條，按住 ㄧ 不放會一路送出
+            # 「一一一一一」——每次重複都被當成「又打了一個一」。
+            return None
+        slots = self.session.editor.slots
+        if slot not in slots:
+            # 填空位。照順序往後填不必多問；只有填到已填欄位「前面」時，才需要
+            # 確認合出來的東西是不是真的存在——ㄍ 併到待決的 ㄧ 上會得到 ㄍㄧ，
+            # 而國語沒有這個組合，「一個」因此變成 ㄍㄧㄜˋ。
+            if any(
+                SLOT_ORDER.index(name) > SLOT_ORDER.index(slot) for name in slots
+            ):
+                merged = dict(slots)
+                merged[slot] = symbol
+                spelling = "".join(
+                    merged.get(name, "") for name in SLOT_ORDER
+                )
+                if not self.session.prefix_has_candidates(spelling):
+                    return []
+            return None
+        order = self.session.editor.edit_order
+        if (
+            order
+            and order[-1] == slot
+            and slots[slot] != symbol
+            and len(slots) > 1
+        ):
+            return None
+        position = order.index(slot) if slot in order else len(order)
+        return [
+            slots[name]
+            for name in order[position + 1 :]
+            if SLOT_ORDER.index(name) < SLOT_ORDER.index(slot)
+        ]
+
+    def _close_syllable_before(self, carry: list[str]) -> bool:
+        """Commit what is pending minus ``carry``, as first tone.
+
+        Returns False and puts the editor back exactly as it was when that
+        cannot produce a real character. A partial spelling has to stay
+        completable, so the caller falls back to merging rather than eating the
+        keystroke.
+        """
+        slots = self.session.editor.slots
+        keeping = [value for value in slots.values() if value not in carry]
+        if not keeping:
+            return False
+
+        def in_slot_order(values):
+            return sorted(values, key=lambda value: SLOT_ORDER.index(slot_for(value)))
+
+        self.session.clear()
+        for value in in_slot_order(keeping):
+            self.session.input_symbol(value)
+        if not any(value in TONES for value in keeping):
+            self.session.input_symbol("ˉ")
+
+        if not self.session.candidates or self._is_literal_bopomofo(
+            self.session.candidates[0]
+        ):
+            self.session.clear()
+            for value in in_slot_order(slots.values()):
+                self.session.input_symbol(value)
+            return False
+
+        self._accept_active_candidate(0)
+        for value in carry:
+            self.session.input_symbol(value)
+        return True
+
+    def _render_event(self, event: Event) -> None:
+        self._render_buffer()
+        if event.kind is EventKind.BELL:
+            self._bell(event.reason)
+
+    def _render_buffer(self, keep_candidates: bool = False) -> None:
+        segment_texts = [segment.text for segment in self.segments]
+
+        active_text = self.session.preedit
+        # Draw the reading in progress where the caret is, not always at the
+        # end. Honouring only Backspace's gap put a half-typed 我們|好ㄉ at the
+        # far right, so the reading appeared to jump before it was even
+        # finished. _accept_active_candidate resolves the final position the
+        # same way, so what is drawn and where it lands agree.
+        if self.replacement_index is not None:
+            active_index = self.replacement_index
+        elif self.focus_index is not None:
+            active_index = self.focus_index + 1
+        else:
+            active_index = len(segment_texts)
+
+        if keep_candidates and self.showCandidates:
+            candidates, _ = self._candidate_target()
+            candidate_index = self._absolute_candidate_index(self.candidateCursor)
+            if candidates and 0 <= candidate_index < len(candidates):
+                preview = candidates[candidate_index]
+                if self.reading_open and self.session.candidates:
+                    active_text = preview
+                elif self.candidate_choices:
+                    choice = self.candidate_choices[candidate_index]
+                    segment_texts[choice.start : choice.end] = list(choice.text)
+                else:
+                    target_index = self._candidate_segment_index()
+                    if target_index is not None:
+                        segment_texts[target_index] = preview
+
+        if active_text:
+            segment_texts.insert(active_index, active_text)
+
+        composition = "".join(segment_texts)
+        self.setCompositionString(composition)
+
+        if active_text:
+            cursor = len("".join(segment_texts[:active_index])) + len(active_text)
+        elif self.focus_index is not None and self.segments:
+            cursor = len("".join(segment_texts[: self.focus_index + 1]))
+        else:
+            cursor = len(composition)
+        self.setCompositionCursor(cursor)
+
+        if keep_candidates and self.showCandidates:
+            candidates, _ = self._candidate_target()
+            self.setCandidateList(self._visible_candidates(candidates))
+            # PIME replies are per key event. Re-assert visibility on every
+            # navigation reply; otherwise the native UI treats the missing
+            # flag as closed even though Python still thinks it is open.
+            self.setShowCandidates(True)
+        else:
+            self.candidate_page = 0
+            self.candidate_choices = []
+            self.setCandidateList([])
+            self.setShowCandidates(False)
+            self.setCandidateCursor(0)
+        self._update_completion()
+
+    def _commit_buffer(self, suffix: str = "") -> None:
+        # Space, Enter, punctuation, Shift, deactivation, and direct English
+        # insertion all commit through here. Re-apply the shared default so a
+        # correct candidate cannot remain hidden behind Down at send time.
+        self._apply_phrase_ranking()
+        text = "".join(segment.text for segment in self.segments)
+        if not text:
+            self._bell("沒有可以送出的文字")
+            return
+        # A composition the user corrected by hand is the strongest personal
+        # signal there is, yet it used to vanish at commit: only whole-choice
+        # picks learned phrases, so a sentence assembled from per-character
+        # fixes was forgotten and the next conversion repeated the old
+        # default (first real-user report: a corrected 魔物獵人 re-typed as
+        # 麼惡獵人). Engine-only output stays unlearned on purpose — commits
+        # the user never touched must not reinforce themselves.
+        if (
+            len(self.segments) >= MIN_PHRASE_LENGTH
+            and any(segment.user_corrected for segment in self.segments)
+            and all(len(segment.text) == 1 for segment in self.segments)
+        ):
+            # Name the runs the user actually fixed. Learning every substring
+            # instead turned one sentence into dozens of word-boundary
+            # fragments; a real store reached 6912 entries that way. The
+            # corrected runs are the parts worth recalling on their own.
+            corrected_spans = []
+            run_start = None
+            for index, segment in enumerate(self.segments):
+                if segment.user_corrected:
+                    if run_start is None:
+                        run_start = index
+                elif run_start is not None:
+                    corrected_spans.append((run_start, index))
+                    run_start = None
+            if run_start is not None:
+                corrected_spans.append((run_start, len(self.segments)))
+
+            self.phrase_store.learn(
+                [segment.reading for segment in self.segments],
+                text,
+                extra_spans=corrected_spans,
+            )
+            # 同一批親手修正過的跨度，也記下它接在哪個字後面。學整句沒有意義：
+            # 句首那一段沒有左鄰字，而整句本來就已經是 phrases.json 的職責。
+            for span_start, span_end in corrected_spans:
+                self._learn_context(
+                    span_start, span_end, text[span_start:span_end]
+                )
+        self._record_word_usage()
+        self._record_completions()
+        try:
+            self.pair_store.record(text)
+        except Exception:
+            # 統計絕不能擋住送字。
+            pass
+        self.setCommitString(text + suffix)
+        self._clear_all()
+        self.setCompositionString("")
+        self.setCompositionCursor(0)
+        self.setCandidateList([])
+        self.setShowCandidates(False)
+
+    def _clear_all(self) -> None:
+        self.session.clear()
+        self.segments.clear()
+        self.focus_index = None
+        self.replacement_index = None
+        self.reading_open = False
+        self.candidate_page = 0
+        self.candidate_choices = []
+        self.completion_dismissed = None
+        self.setCandidateList([])
+        self.setShowCandidates(False)
+        self.setCandidateCursor(0)
+        self._update_completion()
+
+    def _bell(self, reason: str) -> None:
+        # SystemAsterisk is the gentler Windows information sound.  Do not
+        # show a tooltip: invalid phonetics should be audible but unobtrusive.
+        try:
+            winsound.PlaySound(
+                "SystemAsterisk",
+                winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+        except RuntimeError:
+            pass

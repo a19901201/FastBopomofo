@@ -1,0 +1,76 @@
+﻿極速注音 1.0.0 — 第三方軟體聲明
+========================================
+
+本安裝包包含或搭配下列開放原始碼元件：
+
+1. PIME
+   專案：https://github.com/EasyIME/PIME
+   本安裝包附帶版本：1.3.0 stable
+   隨附安裝程式來源版本：571759f471c93e288682305148df751a12f5415e
+   修改候選框來源版本：26fcf6ac8874e76b8f75f6826811b03bfdfc2e89
+   （PIME v1.3.0-stable；libIME2 8ad3c9b433d930ce5614c483461dfa78cedb5efd）
+   授權：GNU Lesser General Public License 2.0（各附帶元件依 PIME
+   LICENSE.txt 所列授權）
+   官方安裝檔保留原作者有效的數位簽章；若電腦已有 PIME，安裝程式不會降版。
+   `native_ui` 內附修改後的完整來源、LGPL 條款與可重現建置腳本；候選框 DLL
+   僅在沒有其他 PIME 輸入法模組時套用，解除安裝時還原備份。
+
+2. libchewing
+   專案：https://github.com/chewing/libchewing
+   原始碼版本：3c4a93aa03d574c7f011ff84e8a2437c2f79b2cf
+   授權：GNU Lesser General Public License 2.1 or later
+   詞庫資料識別版本：2025.8.19
+   詞庫資料著作權：Copyright 2025 libchewing Core Team
+   另使用 libchewing-data 版本
+   c44e81aef24b06f1509f19e1be54c99812d0c43f 的明確注音詞條建立讀音索引。
+
+3. Rime Essay（八股文）高頻詞彙與語言模型
+   專案：https://github.com/rime/rime-essay
+   原始碼版本：e9b1a374a6ea015fca5bdd04318924b4483ac35a
+   授權：GNU Lesser General Public License 3.0
+   本專案從 essay.txt 選取權重 500 以上的 2–12 字純中文詞，使用
+   OpenCC s2twp 轉為臺灣正體並建立離線索引；轉換後資料仍依
+   LGPL-3.0 授權。索引包含 113,738 條高頻詞。
+   原作者與資料來源包括 Rime Developers、Chewing、OpenCC、
+   Android Pinyin IME 與萌典；完整名單見上游 AUTHORS。
+
+4. 教育部「85年常用語詞調查報告之各項統計表」
+   提供機關：教育部終身教育司
+   資料集：https://data.gov.tw/dataset/45518
+   授權：政府資料開放授權條款－第1版
+   本專案使用字頻總表與詞頻總表建立台灣預設候選排序索引，包含
+   4,610 個字頻與 43,632 個二至十二字詞頻。完整顯名聲明見
+   MOE-OPEN-DATA-NOTICE.txt。
+
+5. McBopomofo 詞庫
+   專案：https://github.com/openvanilla/McBopomofo
+   原始碼版本：ee9941a6bdafe0fd58412207c04c1e985dd57b03
+   授權：MIT
+   本專案合併 BPMFBase.txt、BPMFMappings.txt、phrase.occ、目前
+   libchewing-data 明確注音詞條及 Rime Essay 權重，產生 178,148 條
+   單字／詞語的精確注音索引。Rime Essay 權重只套用到已有明確注音證據
+   的拼法，不會用文字相同推測破音字讀法。
+
+6. 新酷音雙詞語言模型（Chewing Chinese Bigram Language Model）
+   專案：https://codeberg.org/chewing/libchewing-data
+   檔案：dict/chewing_v4/bigram_p50.arpa
+   原始碼版本：40acb515b420eb0eaeb0186db1113a72cc9f4e94
+   原始檔 SHA-256：ce25ad7e282cfc710f61eea20ba666b3116ffc37de02f92e2df889fbeb811ee5
+   著作權：Chewing Project
+   授權：Creative Commons Attribution 4.0 International（CC BY 4.0）
+         https://creativecommons.org/licenses/by/4.0/
+   修改：由 tools/build_bigram_model.py 從 ARPA 文字格式轉成精簡的二進位
+   表（bopomofo_core/data/bigram_model.bin.gz），對數機率四捨五入到
+   0.001；沒有增刪任何詞條。整句選字以它判斷前後文。
+
+完整授權條款隨安裝程式放在安裝目錄：
+
+- PIME-LICENSE.txt
+- libchewing-COPYING.txt
+- rime-essay-LICENSE.txt
+- MOE-OPEN-DATA-NOTICE.txt
+- McBopomofo-LICENSE.txt
+- libchewing-data-CC-BY-4.0.txt
+
+個人學習資料位於 %APPDATA%\PinnedBopomofo。解除安裝預設保留該資料，方便
+重新安裝或自行備份。
