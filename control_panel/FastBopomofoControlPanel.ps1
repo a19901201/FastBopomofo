@@ -118,6 +118,191 @@ $script:Fonts = @{
     MetricValue = New-Object System.Drawing.Font("Microsoft JhengHei UI", 10.5, [System.Drawing.FontStyle]::Bold)
 }
 
+function Get-FastBopomofoIconPath {
+    param([string]$PanelRoot)
+    if ([string]::IsNullOrWhiteSpace($PanelRoot)) { return $null }
+    $parentRoot = Split-Path -Parent $PanelRoot
+    if ([string]::IsNullOrWhiteSpace($parentRoot)) { return $null }
+    $candidates = @(
+        (Join-Path $parentRoot "icon.ico"),
+        (Join-Path $parentRoot (Join-Path "pime_module" "icon.ico"))
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function New-FastBopomofoBadgeBitmapFromBytes {
+    param([byte[]]$IconBytes)
+    if (-not $IconBytes -or $IconBytes.Length -lt 22) { return $null }
+    $reserved = [BitConverter]::ToUInt16($IconBytes, 0)
+    $icoType = [BitConverter]::ToUInt16($IconBytes, 2)
+    $entryCount = [BitConverter]::ToUInt16($IconBytes, 4)
+    if ($reserved -ne 0 -or $icoType -ne 1 -or $entryCount -eq 0) { return $null }
+    if ((6 + (16 * $entryCount)) -gt $IconBytes.Length) { return $null }
+
+    $bestArea = -1
+    $bestW = 0
+    $bestH = 0
+    $bestLen = 0
+    $bestOffset = 0
+    $bestIsPng = $false
+    $pngSig = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+
+    for ($i = 0; $i -lt $entryCount; $i++) {
+        $pos = 6 + ($i * 16)
+        $w = [int]$IconBytes[$pos]; if ($w -eq 0) { $w = 256 }
+        $h = [int]$IconBytes[$pos + 1]; if ($h -eq 0) { $h = 256 }
+        $dataLen = [BitConverter]::ToUInt32($IconBytes, $pos + 8)
+        $dataOffset = [BitConverter]::ToUInt32($IconBytes, $pos + 12)
+        if ($dataLen -eq 0) { continue }
+        if (([uint64]$dataOffset + [uint64]$dataLen) -gt [uint64]$IconBytes.Length) { continue }
+
+        $isPng = $false
+        if ($dataLen -ge 8) {
+            $isPng = $true
+            for ($s = 0; $s -lt 8; $s++) {
+                if ($IconBytes[[int]$dataOffset + $s] -ne $pngSig[$s]) {
+                    $isPng = $false
+                    break
+                }
+            }
+        }
+
+        $area = $w * $h
+        # 同尺寸時優先採用 PNG，避免 .NET Framework Icon.ToBitmap 解析差異
+        if ($area -gt $bestArea -or ($area -eq $bestArea -and $isPng -and -not $bestIsPng)) {
+            $bestArea = $area
+            $bestW = $w
+            $bestH = $h
+            $bestLen = [int]$dataLen
+            $bestOffset = [int]$dataOffset
+            $bestIsPng = $isPng
+        }
+    }
+
+    if ($bestArea -le 0 -or $bestLen -le 0) { return $null }
+
+    if ($bestIsPng) {
+        $pngStream = $null
+        $sourceImage = $null
+        $bitmap = $null
+        $graphics = $null
+        try {
+            $pngStream = New-Object System.IO.MemoryStream($IconBytes, $bestOffset, $bestLen, $false)
+            $sourceImage = [System.Drawing.Image]::FromStream($pngStream)
+            $bitmap = New-Object System.Drawing.Bitmap(
+                $sourceImage.Width,
+                $sourceImage.Height,
+                [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+            )
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
+            $graphics.DrawImage($sourceImage, 0, 0, $sourceImage.Width, $sourceImage.Height)
+            return $bitmap
+        }
+        catch {
+            if ($bitmap) { try { $bitmap.Dispose() } catch { } }
+            return $null
+        }
+        finally {
+            if ($graphics) { try { $graphics.Dispose() } catch { } }
+            if ($sourceImage) { try { $sourceImage.Dispose() } catch { } }
+            if ($pngStream) { try { $pngStream.Dispose() } catch { } }
+        }
+    }
+
+    $icoStream = $null
+    $sizedIcon = $null
+    $rawBitmap = $null
+    $bitmap = $null
+    $graphics = $null
+    try {
+        $icoStream = New-Object System.IO.MemoryStream(,$IconBytes)
+        $sizedIcon = New-Object System.Drawing.Icon($icoStream, $bestW, $bestH)
+        $rawBitmap = $sizedIcon.ToBitmap()
+        $bitmap = New-Object System.Drawing.Bitmap(
+            $rawBitmap.Width,
+            $rawBitmap.Height,
+            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+        )
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
+        $graphics.DrawImage($rawBitmap, 0, 0, $rawBitmap.Width, $rawBitmap.Height)
+        return $bitmap
+    }
+    catch {
+        if ($bitmap) { try { $bitmap.Dispose() } catch { } }
+        return $null
+    }
+    finally {
+        if ($graphics) { try { $graphics.Dispose() } catch { } }
+        if ($rawBitmap) { try { $rawBitmap.Dispose() } catch { } }
+        if ($sizedIcon) { try { $sizedIcon.Dispose() } catch { } }
+        if ($icoStream) { try { $icoStream.Dispose() } catch { } }
+    }
+}
+
+function New-FastBopomofoShellIcons {
+    param([string]$PanelRoot)
+    $result = @{
+        IconPath   = $null
+        FormIcon   = $null
+        TrayIcon   = $null
+        BadgeImage = $null
+    }
+    $iconPath = Get-FastBopomofoIconPath -PanelRoot $PanelRoot
+    if (-not $iconPath) { return $result }
+
+    $bytes = $null
+    $formStream = $null
+    $trayStream = $null
+    $formIcon = $null
+    $trayIcon = $null
+    $badgeImage = $null
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($iconPath)
+        if (-not $bytes -or $bytes.Length -lt 22) { return $result }
+
+        $formStream = New-Object System.IO.MemoryStream(,$bytes)
+        $formIcon = New-Object System.Drawing.Icon($formStream)
+
+        try {
+            $smallSize = [System.Windows.Forms.SystemInformation]::SmallIconSize
+            $trayStream = New-Object System.IO.MemoryStream(,$bytes)
+            $trayIcon = New-Object System.Drawing.Icon($trayStream, $smallSize)
+        }
+        catch {
+            if ($trayIcon) { try { $trayIcon.Dispose() } catch { } }
+            try { $trayIcon = [System.Drawing.Icon]$formIcon.Clone() } catch { $trayIcon = $null }
+        }
+
+        $badgeImage = New-FastBopomofoBadgeBitmapFromBytes -IconBytes $bytes
+
+        $result.IconPath = $iconPath
+        $result.FormIcon = $formIcon
+        $result.TrayIcon = $trayIcon
+        $result.BadgeImage = $badgeImage
+    }
+    catch {
+        if ($badgeImage) { try { $badgeImage.Dispose() } catch { } }
+        if ($trayIcon) { try { $trayIcon.Dispose() } catch { } }
+        if ($formIcon) { try { $formIcon.Dispose() } catch { } }
+        $result.IconPath = $null
+        $result.FormIcon = $null
+        $result.TrayIcon = $null
+        $result.BadgeImage = $null
+    }
+    finally {
+        if ($trayStream) { try { $trayStream.Dispose() } catch { } }
+        if ($formStream) { try { $formStream.Dispose() } catch { } }
+    }
+    return $result
+}
+
 function Dispose-ShellFonts {
     foreach ($font in @(
         $script:UiFont,
@@ -361,6 +546,11 @@ $panelState = @{
     BaseNavRowHeight   = 46
     BaseBrandBadgeSize = 40
     Form               = $null
+    IconPath           = $null
+    AppIcon            = $null
+    TrayIconImage      = $null
+    BrandBadgeImage    = $null
+    DisposeAssets      = $null
     ShellLayout        = $null
     Sidebar            = $null
     BrandPanel         = $null
@@ -417,10 +607,42 @@ if (-not $NoShow) {
     Start-FastBopomofoBackup -ModuleRoot $context.ModuleRoot -StateRoot $context.StateRoot -BackupRoot $context.BackupRoot
 }
 
+$disposeShellAssets = {
+    $badgeImg = $panelState.BrandBadgeImage
+    $panelState.BrandBadgeImage = $null
+    if ($badgeImg) {
+        try { $badgeImg.Dispose() } catch { }
+    }
+    $trayImg = $panelState.TrayIconImage
+    $panelState.TrayIconImage = $null
+    if ($trayImg) {
+        try { $trayImg.Dispose() } catch { }
+    }
+    $appIco = $panelState.AppIcon
+    $panelState.AppIcon = $null
+    if ($appIco) {
+        try { $appIco.Dispose() } catch { }
+    }
+}.GetNewClosure()
+$panelState.DisposeAssets = $disposeShellAssets
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "極速注音 控制台"
 $form.Font = $script:UiFont
 $form.StartPosition = "CenterScreen"
+$shellIcons = New-FastBopomofoShellIcons -PanelRoot $PSScriptRoot
+$panelState.IconPath = $shellIcons.IconPath
+$panelState.AppIcon = $shellIcons.FormIcon
+$panelState.TrayIconImage = $shellIcons.TrayIcon
+$panelState.BrandBadgeImage = $shellIcons.BadgeImage
+if ($panelState.AppIcon) {
+    $form.Icon = $panelState.AppIcon
+}
+$form.Add_Disposed(({
+    if ($panelState.DisposeAssets) {
+        & $panelState.DisposeAssets
+    }
+}).GetNewClosure())
 # 建構期間先關閉自動縮放並暫停排版，待所有控制項就定位後再統一啟用 DPI 縮放，
 # 避免建構期 SizeChanged 事件與 WinForms AutoScale 交互觸發造成重複換算。
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
@@ -477,7 +699,7 @@ $brandPanel.Margin = New-Object System.Windows.Forms.Padding(0)
 [void]$brandPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
 
 $brandBadge = New-Object System.Windows.Forms.Label
-$brandBadge.Text = "注"
+$brandBadge.Text = if ($panelState.BrandBadgeImage) { "" } else { "注" }
 $brandBadge.Font = $script:Fonts.BrandGlyph
 $brandBadge.ForeColor = $script:Theme.SidebarIndicator
 $brandBadge.BackColor = $script:Theme.SidebarBadgeBg
@@ -485,12 +707,40 @@ $brandBadge.TextAlign = "MiddleCenter"
 $brandBadge.AutoSize = $false
 $brandBadge.Size = New-Object System.Drawing.Size(40, 40)
 $brandBadge.Margin = New-Object System.Windows.Forms.Padding(0, 2, 12, 0)
+Enable-DoubleBuffer -Control $brandBadge
 $brandBadge.Add_Paint(({
     param($sender, $eventArgs)
+    $g = $eventArgs.Graphics
+    $badgeImage = $panelState.BrandBadgeImage
+    if ($badgeImage) {
+        $prevInterp = $g.InterpolationMode
+        $prevSmooth = $g.SmoothingMode
+        $prevPixel = $g.PixelOffsetMode
+        try {
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+
+            $pad = [Math]::Max(2, [int][Math]::Round([Math]::Min($sender.Width, $sender.Height) * 0.08))
+            $availW = [Math]::Max(1, $sender.Width - ($pad * 2))
+            $availH = [Math]::Max(1, $sender.Height - ($pad * 2))
+            $ratio = [Math]::Min([double]$availW / [double]$badgeImage.Width, [double]$availH / [double]$badgeImage.Height)
+            $drawW = [Math]::Max(1, [int][Math]::Round($badgeImage.Width * $ratio))
+            $drawH = [Math]::Max(1, [int][Math]::Round($badgeImage.Height * $ratio))
+            $drawX = [int][Math]::Floor(($sender.Width - $drawW) / 2.0)
+            $drawY = [int][Math]::Floor(($sender.Height - $drawH) / 2.0)
+            $g.DrawImage($badgeImage, $drawX, $drawY, $drawW, $drawH)
+        }
+        finally {
+            $g.InterpolationMode = $prevInterp
+            $g.SmoothingMode = $prevSmooth
+            $g.PixelOffsetMode = $prevPixel
+        }
+    }
     $borderColor = $panelState.Theme.SidebarIndicator
     $pen = New-Object System.Drawing.Pen($borderColor, 1)
     try {
-        $eventArgs.Graphics.DrawRectangle($pen, 0, 0, $sender.Width - 1, $sender.Height - 1)
+        $g.DrawRectangle($pen, 0, 0, $sender.Width - 1, $sender.Height - 1)
     }
     finally { $pen.Dispose() }
 }).GetNewClosure())
@@ -1323,7 +1573,9 @@ if ($NoShow) {
     Write-Output "buildFailures=$($buildFailures.Count)"
     foreach ($failure in $buildFailures) { Write-Output "  建構失敗 $failure" }
     $toolTip.Dispose()
+    try { $form.Icon = $null } catch { }
     $form.Dispose()
+    & $panelState.DisposeAssets
     Dispose-ShellFonts
     return
 }
@@ -1349,7 +1601,15 @@ $restartItem = $trayMenu.Items.Add("重啟 PIME")
 $exitItem = $trayMenu.Items.Add("結束")
 
 $trayIcon = New-Object System.Windows.Forms.NotifyIcon
-$trayIcon.Icon = [System.Drawing.SystemIcons]::Application
+$trayIcon.Icon = if ($panelState.TrayIconImage) {
+    $panelState.TrayIconImage
+}
+elseif ($panelState.AppIcon) {
+    $panelState.AppIcon
+}
+else {
+    [System.Drawing.SystemIcons]::Application
+}
 $trayIcon.Text = "極速注音 控制台"
 $trayIcon.ContextMenuStrip = $trayMenu
 $trayIcon.Visible = $true
@@ -1396,10 +1656,12 @@ try {
 finally {
     & $panelState.WriteLog -Component "control-panel" -Level "INFO" -Message "控制台已結束。" -StateRoot $context.StateRoot
     try { $wakeTimer.Stop(); $wakeTimer.Dispose() } catch { }
-    try { $trayIcon.Visible = $false; $trayIcon.Dispose() } catch { }
+    try { $trayIcon.Visible = $false; $trayIcon.Icon = $null; $trayIcon.Dispose() } catch { }
     try { $trayMenu.Dispose() } catch { }
     try { $toolTip.Dispose() } catch { }
+    try { $form.Icon = $null } catch { }
     $form.Dispose()
+    & $panelState.DisposeAssets
     Dispose-ShellFonts
     if ($panelState.WakeEvent) { try { $panelState.WakeEvent.Dispose() } catch { } }
     if ($panelState.Mutex) {

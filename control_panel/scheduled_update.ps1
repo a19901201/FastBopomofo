@@ -275,11 +275,17 @@ function Show-FastBopomofoUpdateNotification {
     catch {
         # WinRT Toast 不可用時改以暫時性 NotifyIcon 氣球通知作為後備。
         $notifyIcon = $null
+        $appIcon = $null
         try {
             Add-Type -AssemblyName System.Windows.Forms
             Add-Type -AssemblyName System.Drawing
             $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-            $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+            try {
+                $appIcon = [System.Drawing.Icon]::new((Join-Path $resolvedPanelRoot '../icon.ico'), 16, 16)
+                $notifyIcon.Icon = $appIcon
+            } catch {
+                $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+            }
             $notifyIcon.Text = "極速注音"
             $notifyIcon.Visible = $true
             $clickState = @{ Url = $safeUrl; Clicked = $false }
@@ -302,6 +308,7 @@ function Show-FastBopomofoUpdateNotification {
             if ($notifyIcon) {
                 try { $notifyIcon.Visible = $false; $notifyIcon.Dispose() } catch { }
             }
+            if ($appIcon) { $appIcon.Dispose() }
         }
     }
 }

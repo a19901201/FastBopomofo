@@ -279,7 +279,14 @@ jobs:
             "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
             "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
           ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
-          if ($ver -eq '1.1.0') {
+          if ($ver -eq '1.1.1') {
+            @(
+              ''
+              '## 本版更新'
+              '- 桌面與開始選單捷徑、控制台、系統匣和安裝程式改用極速注音新圖示。'
+              '- 內含多種尺寸的圖示，配合不同顯示縮放比例。'
+            ) | Add-Content -Path release-notes.md -Encoding utf8NoBOM
+          } elseif ($ver -eq '1.1.0') {
             @(
               ''
               '## 本版更新'

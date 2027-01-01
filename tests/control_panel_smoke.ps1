@@ -534,8 +534,269 @@ finally {
     Remove-Item -LiteralPath $layoutSandbox -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- 7. 圖示路徑、PNG/BMP ICO、品牌徽章縮放、回退與資源釋放 ----------------
+Assert-True ($shellText -match [regex]::Escape('function Get-FastBopomofoIconPath')) "控制台缺少 Get-FastBopomofoIconPath"
+Assert-True ($shellText -match [regex]::Escape('function New-FastBopomofoShellIcons')) "控制台缺少 New-FastBopomofoShellIcons"
+Assert-True ($shellText -match [regex]::Escape('$form.Icon = $panelState.AppIcon')) "表單沒有套用載入的 AppIcon"
+Assert-True ($shellText -match [regex]::Escape('$panelState.TrayIconImage')) "系統列圖示沒有套用 TrayIconImage"
+Assert-True ($shellText -match [regex]::Escape('[System.Drawing.SystemIcons]::Application')) "系統列圖示缺少預設回退"
+Assert-True ($shellText -match [regex]::Escape('$panelState.BrandBadgeImage')) "側欄品牌徽章沒有套用 BrandBadgeImage"
+Assert-True ($shellText -match [regex]::Escape('$panelState.DisposeAssets')) "控制台缺少統一的圖示資源釋放機制"
+Assert-True ($shellText -match [regex]::Escape('$trayIcon.Icon = $null')) "退出時應先解除系統列圖示參照再釋放"
+Assert-True ($shellText -match [regex]::Escape('$form.Icon = $null')) "退出時應先解除表單圖示參照再釋放"
+Assert-True ($shellText -match [regex]::Escape('$form.Add_Disposed(')) "控制台應在表單釋放時清理圖示資源"
+
+$iconHelperNames = @("Get-FastBopomofoIconPath", "New-FastBopomofoBadgeBitmapFromBytes", "New-FastBopomofoShellIcons")
+$iconHelperCode = New-Object System.Collections.Generic.List[string]
+foreach ($fnName in $iconHelperNames) {
+    $fnAst = $shellAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq $fnName
+    }, $true)
+    Assert-True ($null -ne $fnAst) "在控制台 AST 中找不到函式 $fnName"
+    if ($fnAst) { $iconHelperCode.Add($fnAst.Extent.Text) }
+}
+
+function New-SmokePngIco([string]$Path, [int[]]$Sizes, [System.Drawing.Color]$Color) {
+    $entries = @()
+    foreach ($sz in $Sizes) {
+        $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.Clear($Color)
+        $g.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $data = $ms.ToArray()
+        $ms.Dispose()
+        $bmp.Dispose()
+        $entries += [pscustomobject]@{ Size = $sz; Data = $data }
+    }
+    $out = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($out)
+    $bw.Write([uint16]0)
+    $bw.Write([uint16]1)
+    $bw.Write([uint16]$entries.Count)
+    $offset = 6 + (16 * $entries.Count)
+    foreach ($e in $entries) {
+        $dim = if ($e.Size -ge 256) { [byte]0 } else { [byte]$e.Size }
+        $bw.Write($dim); $bw.Write($dim); $bw.Write([byte]0); $bw.Write([byte]0)
+        $bw.Write([uint16]1); $bw.Write([uint16]32)
+        $bw.Write([uint32]$e.Data.Length); $bw.Write([uint32]$offset)
+        $offset += $e.Data.Length
+    }
+    foreach ($e in $entries) { $bw.Write($e.Data) }
+    $bw.Flush()
+    [IO.File]::WriteAllBytes($Path, $out.ToArray())
+    $bw.Dispose()
+    $out.Dispose()
+}
+
+function New-SmokeBmpIco([string]$Path, [int[]]$Sizes, [System.Drawing.Color]$Color) {
+    $entries = @()
+    foreach ($sz in $Sizes) {
+        $maskRowBytes = [int]([Math]::Ceiling($sz / 32.0) * 4)
+        $xorSize = $sz * $sz * 4
+        $andSize = $maskRowBytes * $sz
+        $ms = New-Object System.IO.MemoryStream
+        $bw = New-Object System.IO.BinaryWriter($ms)
+        $bw.Write([uint32]40)
+        $bw.Write([int32]$sz)
+        $bw.Write([int32]($sz * 2))
+        $bw.Write([uint16]1)
+        $bw.Write([uint16]32)
+        $bw.Write([uint32]0)
+        $bw.Write([uint32]($xorSize + $andSize))
+        $bw.Write([int32]0); $bw.Write([int32]0)
+        $bw.Write([uint32]0); $bw.Write([uint32]0)
+        $pixel = [byte[]]@($Color.B, $Color.G, $Color.R, $Color.A)
+        for ($i = 0; $i -lt ($sz * $sz); $i++) { $bw.Write($pixel) }
+        $bw.Write((New-Object byte[] $andSize))
+        $bw.Flush()
+        $entries += [pscustomobject]@{ Size = $sz; Data = $ms.ToArray() }
+        $bw.Dispose()
+        $ms.Dispose()
+    }
+    $out = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($out)
+    $bw.Write([uint16]0)
+    $bw.Write([uint16]1)
+    $bw.Write([uint16]$entries.Count)
+    $offset = 6 + (16 * $entries.Count)
+    foreach ($e in $entries) {
+        $dim = if ($e.Size -ge 256) { [byte]0 } else { [byte]$e.Size }
+        $bw.Write($dim); $bw.Write($dim); $bw.Write([byte]0); $bw.Write([byte]0)
+        $bw.Write([uint16]1); $bw.Write([uint16]32)
+        $bw.Write([uint32]$e.Data.Length); $bw.Write([uint32]$offset)
+        $offset += $e.Data.Length
+    }
+    foreach ($e in $entries) { $bw.Write($e.Data) }
+    $bw.Flush()
+    [IO.File]::WriteAllBytes($Path, $out.ToArray())
+    $bw.Dispose()
+    $out.Dispose()
+}
+
+if ($iconHelperCode.Count -eq $iconHelperNames.Count) {
+    . ([scriptblock]::Create($iconHelperCode -join "`r`n"))
+
+    $iconSandbox = Join-Path ([IO.Path]::GetTempPath()) ("fastbopomofo-icon-smoke-" + [Guid]::NewGuid().ToString("N"))
+    $oldAppDataIcon = $env:APPDATA
+    $oldLocalAppDataIcon = $env:LOCALAPPDATA
+    try {
+        $sandboxPanel = Join-Path $iconSandbox "control_panel"
+        $sandboxSourceDir = Join-Path $iconSandbox "pime_module"
+        New-Item -ItemType Directory -Path $sandboxPanel -Force | Out-Null
+        New-Item -ItemType Directory -Path $sandboxSourceDir -Force | Out-Null
+        $env:APPDATA = $iconSandbox
+        $env:LOCALAPPDATA = $iconSandbox
+
+        foreach ($dep in @("logging.ps1", "update_check.ps1", "restart_pime.ps1")) {
+            Copy-Item -LiteralPath (Join-Path $panelRoot $dep) -Destination (Join-Path $sandboxPanel $dep) -Force
+        }
+
+        $deployedIco = Join-Path $iconSandbox "icon.ico"
+        $sourceIco = Join-Path $sandboxSourceDir "icon.ico"
+        $pngColor = [System.Drawing.Color]::FromArgb(255, 224, 112, 48)
+        $bmpColor = [System.Drawing.Color]::FromArgb(255, 48, 128, 224)
+
+        # 7a. 缺檔時回傳 null
+        Assert-True ($null -eq (Get-FastBopomofoIconPath -PanelRoot $sandboxPanel)) "無圖示時 Get-FastBopomofoIconPath 應回傳 null"
+        $missingIcons = New-FastBopomofoShellIcons -PanelRoot $sandboxPanel
+        Assert-True ($null -eq $missingIcons.FormIcon -and $null -eq $missingIcons.TrayIcon -and $null -eq $missingIcons.BadgeImage) "無圖示時 New-FastBopomofoShellIcons 應全部回傳 null"
+
+        # 7b. 僅來源路徑 pime_module/icon.ico 存在（經典 BMP ICO）
+        New-SmokeBmpIco -Path $sourceIco -Sizes @(16, 32) -Color $bmpColor
+        Assert-True ((Get-FastBopomofoIconPath -PanelRoot $sandboxPanel) -eq $sourceIco) "應回退解析來源路徑 pime_module/icon.ico"
+        $bmpIcons = New-FastBopomofoShellIcons -PanelRoot $sandboxPanel
+        try {
+            Assert-True ($null -ne $bmpIcons.FormIcon) "BMP ICO 應成功建立 FormIcon"
+            Assert-True ($null -ne $bmpIcons.TrayIcon) "BMP ICO 應成功建立 TrayIcon"
+            Assert-True ($null -ne $bmpIcons.BadgeImage -and $bmpIcons.BadgeImage.Width -eq 32 -and $bmpIcons.BadgeImage.Height -eq 32) "BMP ICO 應擷取最大 32x32 徽章影像"
+            if ($bmpIcons.BadgeImage) {
+                $pxBmp = $bmpIcons.BadgeImage.GetPixel(16, 16)
+                Assert-True ($pxBmp.R -eq $bmpColor.R -and $pxBmp.G -eq $bmpColor.G -and $pxBmp.B -eq $bmpColor.B) "BMP ICO 徽章像素色彩不符：$($pxBmp.R),$($pxBmp.G),$($pxBmp.B)"
+            }
+        }
+        finally {
+            if ($bmpIcons.BadgeImage) { $bmpIcons.BadgeImage.Dispose() }
+            if ($bmpIcons.TrayIcon) { $bmpIcons.TrayIcon.Dispose() }
+            if ($bmpIcons.FormIcon) { $bmpIcons.FormIcon.Dispose() }
+        }
+
+        # 7c. 部署路徑 icon.ico 優先於來源路徑（含 256x256 PNG ICO）
+        New-SmokePngIco -Path $deployedIco -Sizes @(16, 32, 48, 256) -Color $pngColor
+        Assert-True ((Get-FastBopomofoIconPath -PanelRoot $sandboxPanel) -eq $deployedIco) "部署路徑 control_panel 上層 icon.ico 應優先於來源路徑"
+        $pngIcons = New-FastBopomofoShellIcons -PanelRoot $sandboxPanel
+        try {
+            Assert-True ($null -ne $pngIcons.FormIcon) "PNG ICO 應成功建立 FormIcon"
+            Assert-True ($null -ne $pngIcons.TrayIcon) "PNG ICO 應成功建立 TrayIcon"
+            Assert-True ($null -ne $pngIcons.BadgeImage -and $pngIcons.BadgeImage.Width -eq 256 -and $pngIcons.BadgeImage.Height -eq 256) "PNG ICO 應擷取最大 256x256 徽章影像"
+            if ($pngIcons.BadgeImage) {
+                $pxPng = $pngIcons.BadgeImage.GetPixel(128, 128)
+                Assert-True ($pxPng.R -eq $pngColor.R -and $pxPng.G -eq $pngColor.G -and $pxPng.B -eq $pngColor.B) "PNG ICO 徽章像素色彩不符：$($pxPng.R),$($pxPng.G),$($pxPng.B)"
+            }
+        }
+        finally {
+            if ($pngIcons.BadgeImage) { $pngIcons.BadgeImage.Dispose() }
+            if ($pngIcons.TrayIcon) { $pngIcons.TrayIcon.Dispose() }
+            if ($pngIcons.FormIcon) { $pngIcons.FormIcon.Dispose() }
+        }
+
+        # 7d. 損毀檔案應安全回退為 null，不得丟出例外
+        [IO.File]::WriteAllBytes($deployedIco, [byte[]](1, 2, 3, 4, 5, 6, 7, 8))
+        $corruptIcons = New-FastBopomofoShellIcons -PanelRoot $sandboxPanel
+        Assert-True ($null -eq $corruptIcons.FormIcon -and $null -eq $corruptIcons.TrayIcon -and $null -eq $corruptIcons.BadgeImage) "損毀的 icon.ico 應安全回退為 null"
+
+        # 7e. 隔離外殼視窗端對端測試（部署路徑 / 來源路徑 / 缺檔 / 損毀 / 1.5x 縮放 / 不鎖檔）
+        $shellSrcIcon = [IO.File]::ReadAllText($shell, [Text.UTF8Encoding]::new($false))
+        $noShowIdxIcon = $shellSrcIcon.LastIndexOf("if (`$NoShow) {")
+        $iconWrapper = Join-Path $sandboxPanel "FastBopomofoControlPanel.smoke.ps1"
+        [IO.File]::WriteAllText($iconWrapper, $shellSrcIcon.Substring(0, $noShowIdxIcon) + "`r`nreturn `$form", [Text.UTF8Encoding]::new($true))
+
+        $probeDefaultForm = New-Object System.Windows.Forms.Form
+        $defaultFormIconHandle = $probeDefaultForm.Icon.Handle
+        $probeDefaultForm.Dispose()
+
+        $runIconCase = {
+            param([string]$CaseName, [bool]$ExpectIcon, [System.Drawing.Color]$ExpectColor, [bool]$DeleteWhileOpen)
+            $f = & $iconWrapper -NoShow
+            try {
+                $f.Opacity = 0
+                $f.ShowInTaskbar = $false
+                $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+                $f.Location = New-Object System.Drawing.Point(-3000, -3000)
+                $f.Show()
+                [System.Windows.Forms.Application]::DoEvents()
+
+                $sl = $f.Controls[0]
+                $sb = $sl.Controls[0]
+                $bp = $sb.Controls[0]
+                $badge = $bp.Controls[0]
+
+                if ($ExpectIcon) {
+                    Assert-True ($null -ne $f.Icon -and $f.Icon.Handle -ne $defaultFormIconHandle) "[$CaseName] 表單應套用 icon.ico"
+                    Assert-True ($badge.Text -eq "") "[$CaseName] 套用圖示時品牌徽章不應顯示文字「注」"
+                    $b1 = New-Object System.Drawing.Bitmap($badge.Width, $badge.Height)
+                    try {
+                        $badge.DrawToBitmap($b1, (New-Object System.Drawing.Rectangle(0, 0, $badge.Width, $badge.Height)))
+                        $c1 = $b1.GetPixel([int]($badge.Width / 2), [int]($badge.Height / 2))
+                        Assert-True ([Math]::Abs($c1.R - $ExpectColor.R) -le 6 -and [Math]::Abs($c1.G - $ExpectColor.G) -le 6 -and [Math]::Abs($c1.B - $ExpectColor.B) -le 6) `
+                            "[$CaseName] 1.0x 品牌徽章未繪出預期圖示色彩：$($c1.R),$($c1.G),$($c1.B)"
+                    }
+                    finally { $b1.Dispose() }
+
+                    $wBefore = $badge.Width
+                    $f.Scale((New-Object System.Drawing.SizeF(1.5, 1.5)))
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Assert-True ([Math]::Abs($badge.Width - $badge.Height) -le 1) "[$CaseName] 1.5x 縮放後品牌徽章應保持正方形：$($badge.Width)x$($badge.Height)"
+                    Assert-True ($badge.Width -gt $wBefore) "[$CaseName] 1.5x 縮放後品牌徽章應等比放大：$wBefore -> $($badge.Width)"
+                    $b2 = New-Object System.Drawing.Bitmap($badge.Width, $badge.Height)
+                    try {
+                        $badge.DrawToBitmap($b2, (New-Object System.Drawing.Rectangle(0, 0, $badge.Width, $badge.Height)))
+                        $c2 = $b2.GetPixel([int]($badge.Width / 2), [int]($badge.Height / 2))
+                        Assert-True ([Math]::Abs($c2.R - $ExpectColor.R) -le 6 -and [Math]::Abs($c2.G - $ExpectColor.G) -le 6 -and [Math]::Abs($c2.B - $ExpectColor.B) -le 6) `
+                            "[$CaseName] 1.5x 品牌徽章未繪出預期圖示色彩：$($c2.R),$($c2.G),$($c2.B)"
+                    }
+                    finally { $b2.Dispose() }
+
+                    if ($DeleteWhileOpen -and (Test-Path -LiteralPath $deployedIco)) {
+                        Remove-Item -LiteralPath $deployedIco -Force
+                        Assert-True (-not (Test-Path -LiteralPath $deployedIco)) "[$CaseName] 控制台開啟期間不應鎖定 icon.ico"
+                    }
+                }
+                else {
+                    Assert-True ($null -ne $f.Icon -and $f.Icon.Handle -eq $defaultFormIconHandle) "[$CaseName] 缺檔或損毀時表單應維持 WinForms 預設圖示"
+                    Assert-True ($badge.Text -eq "注") "[$CaseName] 缺檔或損毀時品牌徽章應回退顯示「注」"
+                }
+            }
+            finally {
+                $f.Close()
+                $f.Dispose()
+            }
+        }
+
+        New-SmokePngIco -Path $deployedIco -Sizes @(16, 32, 48, 256) -Color $pngColor
+        & $runIconCase "deployed-png-ico" $true $pngColor $true
+
+        Remove-Item -LiteralPath $deployedIco -Force -ErrorAction SilentlyContinue
+        & $runIconCase "source-bmp-ico" $true $bmpColor $false
+
+        Remove-Item -LiteralPath $sourceIco -Force -ErrorAction SilentlyContinue
+        & $runIconCase "missing-ico-fallback" $false ([System.Drawing.Color]::Empty) $false
+
+        [IO.File]::WriteAllBytes($deployedIco, [byte[]](9, 8, 7, 6, 5, 4, 3, 2, 1))
+        & $runIconCase "corrupt-ico-fallback" $false ([System.Drawing.Color]::Empty) $false
+    }
+    finally {
+        $env:APPDATA = $oldAppDataIcon
+        $env:LOCALAPPDATA = $oldLocalAppDataIcon
+        Remove-Item -LiteralPath $iconSandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($failures.Count -gt 0) {
     foreach ($failure in $failures) { Write-Output "FAIL: $failure" }
     throw "control_panel_smoke 有 $($failures.Count) 項失敗。"
 }
-Write-Output "PASS: 控制台外殼、$moduleCount 個模組、按鍵表與 Python 原始碼一致、壞模組隔離、多尺寸與縮放排版"
+Write-Output "PASS: 控制台外殼、$moduleCount 個模組、按鍵表與 Python 原始碼一致、壞模組隔離、多尺寸與縮放排版、圖示套用與回退"
