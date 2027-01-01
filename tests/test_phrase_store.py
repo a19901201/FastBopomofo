@@ -1,12 +1,26 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from bopomofo_core.phrase_store import PhraseStore
 
 
 class PhraseStoreTests(unittest.TestCase):
+    def test_failed_write_can_be_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'phrases.json'
+            readings = ['ㄔㄥˊ', 'ㄕˋ']
+            store = PhraseStore(path)
+            store.learn(readings, '城市')
+            with patch.object(store, 'save', side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    store.learn(readings, '程式')
+            self.assertEqual(store.exact(readings), '城市')
+            store.learn(readings, '程式')
+            self.assertEqual(PhraseStore(path).exact(readings), '程式')
+
     def test_learns_multi_length_phrases_and_persists(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "phrases.json"

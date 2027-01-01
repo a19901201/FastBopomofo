@@ -258,6 +258,17 @@ try {
         $failures.Add("只按到 $clicked 個按鈕，控制項走訪可能沒有深入分頁")
     }
 
+    $findAllControls = $null
+    $findAllControls = {
+        param($parent)
+        $list = @()
+        foreach ($child in $parent.Controls) {
+            $list += $child
+            if ($child.Controls.Count -gt 0) { $list += (& $findAllControls $child) }
+        }
+        return $list
+    }
+
     # 狀態分頁要看得到語言模型與自動完成紀錄。上面的沙箱沒有 ModuleRoot，模型那
     # 一列根本不會出現，所以另外拿專案目錄當模組目錄建一次——它跟安裝後的模組目錄
     # 一樣有 bopomofo_core\data\bigram_model.*。
@@ -268,26 +279,105 @@ try {
     $statusDefinition = & (Join-Path $moduleDirectory "10-status.ps1")
     $statusControl = & $statusDefinition.Build $statusContext
     try {
-        $statusGrid = $statusControl.Controls | Where-Object { $_ -is [System.Windows.Forms.DataGridView] } | Select-Object -First 1
-        $statusRows = @(foreach ($row in $statusGrid.Rows) {
-            [pscustomobject]@{ Item = [string]$row.Cells["item"].Value; State = [string]$row.Cells["state"].Value; Detail = [string]$row.Cells["detail"].Value }
-        })
-        $modelRow = $statusRows | Where-Object { $_.Item -like "雙詞語言模型*" } | Select-Object -First 1
-        if (-not $modelRow -or $modelRow.State -ne "存在") {
-            $failures.Add("狀態分頁沒有顯示語言模型存在：$($modelRow | Out-String)")
+        $allStatusItems = & $findAllControls $statusControl
+        $statusGrid = $allStatusItems | Where-Object { $_ -is [System.Windows.Forms.DataGridView] } | Select-Object -First 1
+        if (-not $statusGrid) {
+            $failures.Add("狀態分頁找不到診斷 DataGridView")
         }
-        $completionRow = $statusRows | Where-Object { $_.Item -eq "自動完成紀錄" } | Select-Object -First 1
-        if (-not $completionRow -or $completionRow.Detail -notlike "3 段*") {
-            $failures.Add("狀態分頁沒有正確數出自動完成紀錄（應為 3 段；外層欄位剛好 2 個，別用 2 筆測）：$($completionRow | Out-String)")
+        else {
+            $statusRows = @(foreach ($row in $statusGrid.Rows) {
+                [pscustomobject]@{ Item = [string]$row.Cells["item"].Value; State = [string]$row.Cells["state"].Value; Detail = [string]$row.Cells["detail"].Value }
+            })
+            $modelRow = $statusRows | Where-Object { $_.Item -like "雙詞語言模型*" } | Select-Object -First 1
+            if (-not $modelRow -or $modelRow.State -ne "存在") {
+                $failures.Add("狀態分頁沒有顯示語言模型存在：$($modelRow | Out-String)")
+            }
+            $completionRow = $statusRows | Where-Object { $_.Item -eq "自動完成紀錄" } | Select-Object -First 1
+            if (-not $completionRow -or $completionRow.Detail -notlike "3 段*") {
+                $failures.Add("狀態分頁沒有正確數出自動完成紀錄（應為 3 段；外層欄位剛好 2 個，別用 2 筆測）：$($completionRow | Out-String)")
+            }
+        }
+        $diagToggleBtn = $allStatusItems | Where-Object { $_ -is [System.Windows.Forms.Button] -and $_.Text -eq "展開細節" } | Select-Object -First 1
+        if (-not $diagToggleBtn) {
+            $failures.Add("狀態分頁找不到預設收合的「展開細節」按鈕")
+        }
+        else {
+            Invoke-Click $diagToggleBtn
+            if ($diagToggleBtn.Text -ne "收合細節") {
+                $failures.Add("點擊「展開細節」後按鈕應變為「收合細節」，實際：$($diagToggleBtn.Text)")
+            }
+            Invoke-Click $diagToggleBtn
+            if ($diagToggleBtn.Text -ne "展開細節") {
+                $failures.Add("點擊「收合細節」後按鈕應變回「展開細節」，實際：$($diagToggleBtn.Text)")
+            }
         }
     }
     finally {
         $statusControl.Dispose()
     }
 
+    # 行程外候選視窗預設關閉：沒有偏好檔時按套用必須寫出 enabled=false 且無 BOM。
+    $candidateUiFile = Join-Path $sandbox "candidate-ui.json"
+    if (-not (Test-Path -LiteralPath $candidateUiFile)) {
+        $failures.Add("按了套用，卻沒有寫出 candidate-ui.json")
+    }
+    else {
+        $cBytes = [IO.File]::ReadAllBytes($candidateUiFile)
+        if ($cBytes.Length -ge 3 -and $cBytes[0] -eq 0xEF -and $cBytes[1] -eq 0xBB -and $cBytes[2] -eq 0xBF) {
+            $failures.Add("candidate-ui.json 帶了 BOM")
+        }
+        $cWritten = [Text.Encoding]::UTF8.GetString($cBytes) | ConvertFrom-Json
+        if (-not ($cWritten.enabled -is [bool]) -or $cWritten.enabled -ne $false) {
+            $failures.Add("沒有偏好檔時行程外候選窗應預設關閉並寫下 false，實際為：$($cWritten.enabled) ($($cWritten.enabled.GetType().Name))")
+        }
+    }
+
+    # 行程外候選視窗：只接受明確布林 true 啟用（字串、整數、null、缺欄位、壞 JSON 一律關閉）。
+    $candCases = @(
+        @{ Label = "缺檔";       Raw = $null;                   Expect = $false },
+        @{ Label = "字串 true";  Raw = '{"enabled":"true"}';    Expect = $false },
+        @{ Label = "整數 1";     Raw = '{"enabled":1}';         Expect = $false },
+        @{ Label = "null";       Raw = '{"enabled":null}';      Expect = $false },
+        @{ Label = "缺欄位";     Raw = '{"version":1}';         Expect = $false },
+        @{ Label = "壞 JSON";    Raw = '{not-json';             Expect = $false },
+        @{ Label = "布林 false"; Raw = '{"enabled":false}';     Expect = $false },
+        @{ Label = "布林 true";  Raw = '{"enabled":true}';      Expect = $true }
+    )
+    $candStatusDef = & (Join-Path $moduleDirectory "10-status.ps1")
+    foreach ($case in $candCases) {
+        if ($null -eq $case.Raw) {
+            Remove-Item -LiteralPath $candidateUiFile -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            [IO.File]::WriteAllText($candidateUiFile, $case.Raw, (New-Object Text.UTF8Encoding($false)))
+        }
+        $candPanel = & $candStatusDef.Build $context
+        try {
+            $candAll = & $findAllControls $candPanel
+            $candBox = $candAll | Where-Object { $_ -is [System.Windows.Forms.CheckBox] -and $_.Text -like "*行程外候選視窗*" } | Select-Object -First 1
+            $candGrid = $candAll | Where-Object { $_ -is [System.Windows.Forms.DataGridView] } | Select-Object -First 1
+            if (-not $candBox -or -not $candGrid) {
+                $failures.Add("候選窗案例「$($case.Label)」找不到勾選框或診斷表格")
+                continue
+            }
+            if ($candBox.Checked -ne $case.Expect) {
+                $failures.Add("候選窗案例「$($case.Label)」預期 Checked=$($case.Expect)，實際=$($candBox.Checked)")
+            }
+            $expectStateText = if ($case.Expect) { "啟用" } else { "關閉" }
+            $candRow = @(foreach ($row in $candGrid.Rows) {
+                [pscustomobject]@{ Item = [string]$row.Cells["item"].Value; State = [string]$row.Cells["state"].Value }
+            }) | Where-Object { $_.Item -eq "行程外候選視窗" } | Select-Object -First 1
+            if (-not $candRow -or $candRow.State -ne $expectStateText) {
+                $failures.Add("候選窗案例「$($case.Label)」診斷列預期「$expectStateText」，實際：$($candRow.State)")
+            }
+        }
+        finally {
+            $candPanel.Dispose()
+        }
+    }
+
     # 「套用並重啟 PIME」要真的把自動完成的開關寫下來。沒有偏好檔時勾選框顯示
-    # 預設（開啟），按下套用就該寫出 enabled=true，而且不能帶 BOM——輸入法那側
-    # 雖然用 utf-8-sig 讀得懂，其他 JSON 一律不准有 BOM（json_encoding_smoke）。
+    # 預設（開啟），按下套用就該寫出 enabled=true，而且不能帶 BOM。
     $autocompleteFile = Join-Path $sandbox "autocomplete.json"
     if (-not (Test-Path -LiteralPath $autocompleteFile)) {
         $failures.Add("按了套用，卻沒有寫出 autocomplete.json")
@@ -317,34 +407,30 @@ try {
         }
     }
 
-    # 取消勾選「啟動控制台時自動檢查新版本」後按套用，必須寫出 enabled=false 且無 BOM。
+    # 取消勾選「開機登入後及每天中午自動檢查更新」後按套用，必須寫出 enabled=false 且無 BOM。
+    # 同時測試將行程外候選視窗從 true 切回 false。
     $toggleControl = & (Join-Path $moduleDirectory "10-status.ps1")
     $togglePanel = & $toggleControl.Build $context
     $toggleWatchdog = New-Object System.Windows.Forms.Timer
     $toggleWatchdog.Interval = 250
     $toggleWatchdog.Add_Tick({ [void][DialogWatch]::CloseFirstDialog() })
     try {
-        $findAllControls = $null
-        $findAllControls = {
-            param($parent)
-            $list = @()
-            foreach ($child in $parent.Controls) {
-                $list += $child
-                if ($child.Controls.Count -gt 0) { $list += (& $findAllControls $child) }
-            }
-            return $list
-        }
         $allStatusControls = & $findAllControls $togglePanel
-        $updateBox = $allStatusControls | Where-Object { $_ -is [System.Windows.Forms.CheckBox] -and $_.Text -like "*自動檢查新版本*" } | Select-Object -First 1
+        $updateBox = $allStatusControls | Where-Object { $_ -is [System.Windows.Forms.CheckBox] -and $_.Text -eq "開機登入後及每天中午自動檢查更新" } | Select-Object -First 1
+        $candToggleBox = $allStatusControls | Where-Object { $_ -is [System.Windows.Forms.CheckBox] -and $_.Text -like "*行程外候選視窗*" } | Select-Object -First 1
         $applyBtn = $allStatusControls | Where-Object { $_ -is [System.Windows.Forms.Button] -and $_.Text -eq "套用並重啟 PIME" } | Select-Object -First 1
-        if (-not $updateBox -or -not $applyBtn) {
-            $failures.Add("找不到自動檢查更新勾選框或套用按鈕")
+        if (-not $updateBox -or -not $candToggleBox -or -not $applyBtn) {
+            $failures.Add("找不到排程自動檢查更新勾選框、行程外候選窗勾選框或套用按鈕")
         }
         else {
             if (-not $updateBox.Checked) {
                 $failures.Add("重新開啟狀態頁時，自動檢查更新勾選框應維持開啟")
             }
+            if (-not $candToggleBox.Checked) {
+                $failures.Add("前一個案例已寫入 true，重新開啟狀態頁時行程外候選窗應為開啟")
+            }
             $updateBox.Checked = $false
+            $candToggleBox.Checked = $false
             $toggleWatchdog.Start()
             try { Invoke-Click $applyBtn } finally { $toggleWatchdog.Stop() }
             $offBytes = [IO.File]::ReadAllBytes($updateCheckFile)
@@ -354,6 +440,14 @@ try {
             $offWritten = [Text.Encoding]::UTF8.GetString($offBytes) | ConvertFrom-Json
             if ($offWritten.enabled -ne $false) {
                 $failures.Add("取消勾選自動檢查更新並套用後應寫入 false，實際為：$($offWritten.enabled)")
+            }
+            $candOffBytes = [IO.File]::ReadAllBytes($candidateUiFile)
+            if ($candOffBytes.Length -ge 3 -and $candOffBytes[0] -eq 0xEF -and $candOffBytes[1] -eq 0xBB -and $candOffBytes[2] -eq 0xBF) {
+                $failures.Add("關閉行程外候選窗時寫出的 candidate-ui.json 帶了 BOM")
+            }
+            $candOffWritten = [Text.Encoding]::UTF8.GetString($candOffBytes) | ConvertFrom-Json
+            if ($candOffWritten.enabled -ne $false) {
+                $failures.Add("取消勾選行程外候選窗並套用後應寫入 false，實際為：$($candOffWritten.enabled)")
             }
         }
     }

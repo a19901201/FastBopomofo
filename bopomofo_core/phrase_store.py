@@ -78,6 +78,7 @@ class PhraseStore:
             if 0 <= start < end <= len(readings) and (start, end) not in spans:
                 spans.append((start, end))
 
+        previous = None
         changed = False
         for start, end in spans:
             width = end - start
@@ -87,6 +88,8 @@ class PhraseStore:
             value = phrase[start:end]
             if self._entries.get(key) == value:
                 continue
+            if not changed and self.path is not None:
+                previous = self._entries.copy()
             self._entries.pop(key, None)
             self._entries[key] = value
             changed = True
@@ -95,7 +98,12 @@ class PhraseStore:
             self._entries.pop(next(iter(self._entries)))
             changed = True
         if changed:
-            self.save()
+            try:
+                self.save()
+            except OSError:
+                if previous is not None:
+                    self._entries = previous
+                raise
 
     def prune_redundant(self) -> int:
         """Drop entries fully contained in a longer entry. Returns the count.

@@ -30,12 +30,11 @@ import time
 
 PIPE_NAME = r"\\.\pipe\FastBopomofo.CandidateUI"
 
-# The out-of-process window ships enabled: the first real users read an opt-in
-# hidden in a JSON file as "the feature was never installed". The default is
-# safe because failure falls back, not forward — when the helper is missing or
-# will not start, PIME's own signed candidate window stays in charge and typing
-# is unaffected. Only an explicit {"enabled": false} turns the mirror off; an
-# absent, incomplete, or damaged preference means the default, that is, on.
+# The out-of-process window ships disabled: it is an optional extra, and
+# PIME's own signed candidate window remains the default experience. Only an
+# explicit JSON boolean true, {"enabled": true}, turns the mirror on. An absent,
+# incomplete, damaged, or differently typed preference (for example the string
+# "true" or the number 1) stays off, so there is no way to enable it by accident.
 CONFIG_NAME = "candidate-ui.json"
 
 _FIELD_SEPARATOR = "\x1f"
@@ -53,7 +52,11 @@ def default_config_path() -> str:
 
 
 def mirror_enabled(config_path: str | None = None) -> bool:
-    """Reads the opt-out switch. Only an explicit false disables.
+    """Reads the opt-in switch. Only an explicit JSON boolean true enables.
+
+    A missing file, damaged JSON, a missing key, or any value that is not the
+    JSON literal ``true`` all leave the mirror disabled, so PIME draws the
+    candidate window itself.
 
     Read once when the client is built, never on the typing path, because disk
     access during a key event would stall the host application's input thread.
@@ -62,13 +65,14 @@ def mirror_enabled(config_path: str | None = None) -> bool:
     path = config_path if config_path is not None else default_config_path()
     try:
         # utf-8-sig, not utf-8: Windows PowerShell writes this file with a BOM,
-        # and json.load rejects the BOM as a stray character. Reading it as
-        # plain utf-8 made a correctly written preference silently fall back
-        # to the default.
+        # and json.load rejects the BOM as a stray character.
         with open(path, "r", encoding="utf-8-sig") as handle:
-            return bool(json.load(handle).get("enabled", True))
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            return False
+        return loaded.get("enabled") is True
     except Exception:
-        return True
+        return False
 
 
 def default_helper_path() -> str:

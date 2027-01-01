@@ -46,9 +46,12 @@
   （`pairs.json`），詞網格用它判斷上下文；第一次啟動時由 `usage.json` 預先學一輪。
 - `bopomofo_core/completion_store.py`：自動完成。記錄送出的每一段中文與讀音
   （`completions.json`），打到一半時提示後半段；開關 `autocomplete.json`，預設開啟。
-- `bopomofo_core/candidate_ui_client.py`：把候選清單鏡像給行程外候選視窗。射後
-  不理，絕不可阻塞 —— 出貨版 DLL 呼叫 `TransactNamedPipe` 沒有客戶端逾時，且
-  PIME 的 `server.py` 是單執行緒服務所有應用程式，一次阻塞會凍結全系統打字。
+- `bopomofo_core/candidate_ui_client.py`：把候選清單鏡像給行程外候選視窗，**預設
+  關閉**。只有 `%APPDATA%\FastBopomofo\candidate-ui.json` 明確含 JSON 布林值 `true`
+  的 `enabled` 才啟用；缺檔、壞檔、缺鍵或非布林值（例如字串 `"true"`、數字 `1`）
+  一律關閉，PIME 原廠候選框接手。射後不理，絕不可阻塞 —— 出貨版 DLL 呼叫
+  `TransactNamedPipe` 沒有客戶端逾時，且 PIME 的 `server.py` 是單執行緒服務所有
+  應用程式，一次阻塞會凍結全系統打字。
 - `tests/`：核心與 PIME 整合測試。
 - `installer/`：正式安裝與解除安裝流程。
 - `native_ui/`：候選框的 LGPL 授權與說明。**舊的行程內 DLL(`src/`、`bin/`、
@@ -57,7 +60,8 @@
   收、沒有就略過。二進位與原始碼必須同進退(LGPL),建置會拒絕只有其中一邊的組合。
 - `native_ui/helper/`：**行程外**候選視窗（C++／Win32／GDI，不含 TSF 或 COM），從原始碼建置為 `FastBopomofoCandidateUI.exe`。
   與 Python 模組透過命名管道 `\\.\pipe\FastBopomofo.CandidateUI` 通訊，單一執行個體互斥鎖為 `Local\FastBopomofo.CandidateUI`。
-  輔助程式失效時，PIME 必須仍可正常選字。
+  輔助程式失效時，PIME 必須仍可正常選字。桌面入口與原始碼安裝不得無條件啟動它，
+  必須先確認候選視窗偏好明確為 JSON 布林值 `true`；控制台入口仍照常保留。
 - `native_ui/diagnostics/`：定位策略探測、候選視窗監看、假信標與開關工具。
 
 控制台入口為 `control_panel/FastBopomofoControlPanel.ps1`，桌面入口為 `control_panel/launch_fast_bopomofo.ps1`。
@@ -223,6 +227,8 @@ Win+Space 清單裡、也無法使用；最後由使用者再安裝一次才恢�
   `WOW6432Node`，兩個登錄檢視都要找）。純原始碼安裝不會建立紀錄。
 - **Python 讀 PowerShell 寫的 JSON 要用 `utf-8-sig`。** Windows PowerShell 寫檔會帶
   BOM，用純 `utf-8` 讀會失敗並被靜默吞掉，偏好開關就永遠停在預設值。
+  候選視窗偏好是嚴格 opt-in：只有 `enabled` 為 JSON 布林值 `true` 才開啟，不要用
+  真值判斷 `bool(...)`，否則字串 `"true"` 或數字 `1` 會被誤當成啟用。
 - **Bash heredoc 會吃掉反斜線。** 用 heredoc 餵腳本寫檔時，Windows 路徑裡的 `\t`、`\f`、
   `\b` 會變成控制字元，檔案看起來完全正常——控制台的備份資料夾路徑就這樣壞過。
   `tests/installer_payload_smoke.ps1` 會掃控制字元。
@@ -407,7 +413,9 @@ it and the local reads as `$null`. Static check lives in
   phrases, pins, contexts or word usage; the hint is shown with PIME's
   `showMessage` and nothing changes until the user presses Tab. Claim Tab only
   while a hint is on screen -- without one, Tab belongs to the application
-  (form fields, code indentation) -- and never claim Shift+Tab or Ctrl+Tab.
+  (form fields, code indentation). Never claim Ctrl+Tab. Shift+Tab is reserved
+  for manual phrase learning only during a completed multi-character composition.
+  Shift+Left/Right marks the span; Enter remembers it and sends the sentence.
   The message must never disappear while the hint is still live: an invisible
   hint accepted by Tab is a silent rewrite. Accepted characters are appended to
   the editable composition, not committed; they are `locked` so the lattice

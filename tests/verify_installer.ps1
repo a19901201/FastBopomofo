@@ -184,6 +184,7 @@ try {
         @{ Name = "install.ps1"; Source = (Join-Path $projectRoot "installer\install.ps1") },
         @{ Name = "uninstall.ps1"; Source = (Join-Path $projectRoot "installer\uninstall.ps1") },
         @{ Name = "module_transaction.ps1"; Source = (Join-Path $projectRoot "installer\module_transaction.ps1") },
+        @{ Name = "update_tasks.ps1"; Source = (Join-Path $projectRoot "control_panel\update_tasks.ps1") },
         @{ Name = "THIRD_PARTY_NOTICES.txt"; Source = (Join-Path $projectRoot "release-staging\THIRD_PARTY_NOTICES.txt") },
         @{ Name = "PIME-LICENSE.txt"; Source = (Join-Path $projectRoot "release-staging\PIME-LICENSE.txt") },
         @{ Name = "libchewing-COPYING.txt"; Source = (Join-Path $projectRoot "release-staging\libchewing-COPYING.txt") },
