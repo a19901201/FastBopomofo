@@ -232,7 +232,7 @@ if ($Repair) {
     }
 
     if ($missingDll.Count -gt 0) {
-        $setup = Join-Path $repoRoot "vendor\PIME-1.3.0-stable-setup.exe"
+        $setup = Join-Path $repoRoot "vendor\PIME-2.0.0-beta6-setup.exe"
         $sevenZip = @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe") |
             Where-Object { Test-Path $_ } | Select-Object -First 1
         if (-not (Test-Path -LiteralPath $setup)) { Write-Output "  找不到 $setup，無法還原 DLL。" }

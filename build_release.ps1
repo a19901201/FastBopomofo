@@ -72,7 +72,7 @@ Copy-Item -LiteralPath (Join-Path $projectRoot "licenses\libchewing-data-CC-BY-4
 $workspaceRoot = Split-Path -Parent $projectRoot
 Get-VerifiedFile `
     (Join-Path $workspaceRoot "tmp\PIME-upstream\LICENSE.txt") `
-    "https://raw.githubusercontent.com/EasyIME/PIME/571759f471c93e288682305148df751a12f5415e/LICENSE.txt" `
+    "https://raw.githubusercontent.com/EasyIME/PIME/1911328aac38cc117961a1945fa578316a77f4ff/LICENSE.txt" `
     $pimeLicense `
     @(
         "8383DBC7C8938F879BDBFBB6366DF57B3E2B9612B631714D14F0D5FA7F158A8F",

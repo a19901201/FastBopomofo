@@ -123,7 +123,8 @@ $bopomofo = [ordered]@{
         & $note "按住 Shift 打字母時會遵循大寫鎖定狀態：大寫鎖定開著時 Shift+A 輸出小寫 a，和 Windows 各處一致。"
 
         & $section "中文標點（走 Ctrl，不是 Shift）"
-        & $note "Shift 一律輸出標準 ASCII，這樣同一個實體按鍵在中英模式下才不會有兩種意思。"
+        & $note "預設為半形模式；按 Shift+Space 可在中文模式切換全形／半形（例如 ！＠＃＄％︿ 與 !@#$%^，其中 ^ 的全形是 U+FE3F「︿」）。"
+        & $note "Shift 在半形模式下輸出標準 ASCII，這樣同一個實體按鍵在中英模式下才不會有兩種意思。"
         $rows = @()
         foreach ($key in $marks.Keys) { $rows += ("  Ctrl + {0,-3} {1}" -f $key, $marks[$key]) }
         foreach ($key in $shiftMarks.Keys) { $rows += ("  Ctrl + Shift + {0,-3} {1}" -f $key, $shiftMarks[$key]) }

@@ -68,10 +68,10 @@ VK_OEM_RBRACKET = 0xDD
 # nested quotes 『』 take Ctrl+Shift.
 # What a shifted non-letter key stands for when the host supplies no charCode.
 # charCode is preferred because it follows the active keyboard layout, but
-# without a fallback the key would drop through to the Bopomofo table and a
-# shifted punctuation key would insert a Bopomofo symbol instead of a symbol.
+# without a fallback a composing or full-width shifted punctuation key would
+# drop through to nothing or a mismatched symbol.
+# Shift+Space is intentionally excluded: it toggles full-width/half-width mode.
 SHIFTED_ASCII_FALLBACK = {
-    0x20: " ",
     0x31: "!", 0x32: "@", 0x33: "#", 0x34: "$", 0x35: "%",
     0x36: "^", 0x37: "&", 0x38: "*", 0x39: "(", 0x30: ")",
     VK_OEM_SEMICOLON: ":",
@@ -85,6 +85,14 @@ SHIFTED_ASCII_FALLBACK = {
     0xDC: "|",
     VK_OEM_RBRACKET: "}",
     VK_OEM_QUOTE: '"',
+}
+
+# Exceptions to the standard +0xFEE0 full-width offset used by Microsoft
+# Bopomofo (Taiwan Traditional Chinese). Notably '^' maps to U+FE3F (︿), not
+# U+FF3E (＾).
+FULL_WIDTH_OVERRIDES = {
+    " ": "\u3000",
+    "^": "\uFE3F",
 }
 
 # TSF delivers a preserved key through ITfKeyStrokeMgr rather than the key
@@ -192,6 +200,8 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         # 讀一次就好。打字路徑上碰硬碟會卡住宿主程式的輸入執行緒。
         self.phonetic_correction = correction_enabled()
         self.english_mode = False
+        self.full_width_mode = False
+        self._shift_space_down = False
         self.last_key_event = None
         self.last_key_down_time = 0.0
         self.pending_shift_toggle = False
@@ -447,8 +457,10 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
 
     def onDeactivate(self):
         # A persistent Shift toggle is useful inside the current field, but a
-        # newly focused field should always begin in Bopomofo mode.
+        # newly focused field should always begin in Bopomofo half-width mode.
         self.english_mode = False
+        self.full_width_mode = False
+        self._shift_space_down = False
         self.pending_shift_toggle = False
         self.last_key_down_time = 0.0
         # The helper draws a topmost window; leaving it up after this profile
@@ -470,13 +482,17 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
     def onKeyboardStatusChanged(self, opened):
         self.keyboardOpen = opened
         self.pending_shift_toggle = False
+        self._shift_space_down = False
         self.last_key_down_time = 0.0
         if opened:
             self.english_mode = False
+            self.full_width_mode = False
 
     def _reset_internal_chinese_mode(self) -> None:
         """Reset the field-local mode without overriding the host app."""
         self.english_mode = False
+        self.full_width_mode = False
+        self._shift_space_down = False
         self.pending_shift_toggle = False
         self.last_key_down_time = 0.0
 
@@ -499,7 +515,12 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             self.pending_shift_toggle = False
             self.english_mode = not self.english_mode
         self.last_key_event = keyEvent
-        if self._is_shift_key(keyEvent.keyCode):
+        if keyEvent.keyCode != VK_SPACE and not self._is_shift_key(keyEvent.keyCode):
+            self._shift_space_down = False
+        if (
+            self._is_shift_key(keyEvent.keyCode)
+            and (getattr(keyEvent, "repeatCount", 1) or 1) <= 1
+        ):
             self._phrase_shift_chord = False
         # A Shift press always restamps the clock, because that clock exists to
         # time this very press. Only the first key of a chord stamps it
@@ -524,6 +545,12 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return self.showCandidates and keyEvent.keyCode == VK_PRIOR
         if self.english_mode:
             return False
+        if self._is_shift_space(keyEvent):
+            # Mark the Shift chord so releasing Shift after Shift+Space never
+            # toggles Chinese/English via onPreservedKey; the actual width
+            # toggle happens once in onKeyDown.
+            self._phrase_shift_chord = True
+            return True
         if self._numpad_text(keyEvent) is not None:
             return True
         if keyEvent.keyCode == VK_TAB and self._shift_held(keyEvent):
@@ -537,7 +564,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         if self._shift_ascii(keyEvent) is not None:
             return True
         if keyEvent.keyCode == VK_SPACE:
-            return self.isComposing()
+            return self.isComposing() or self.full_width_mode
         if self.showCandidates and keyEvent.keyCode in (
             VK_UP,
             VK_DOWN,
@@ -557,11 +584,11 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return self.isComposing()
         if symbol_for_event(keyEvent.keyCode, keyEvent.charCode) is not None:
             return True
-        # A key carrying no Bopomofo is ours only while something is being
-        # composed. With an empty buffer the application receives it in the
-        # right place already, so claiming it would change behaviour for no
-        # gain.
-        return self.isComposing() and self._unmapped_ascii(keyEvent) is not None
+        # A key carrying no Bopomofo is ours while composing (so it lands at
+        # the caret) or in full-width mode (so it emits full-width ASCII).
+        return (
+            self.isComposing() or self.full_width_mode
+        ) and self._unmapped_ascii(keyEvent) is not None
 
     def onKeyDown(self, keyEvent):
         if self.pending_shift_toggle:
@@ -574,7 +601,11 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         # Ctrl punctuation shortcuts work in both modes.
         if self._handle_phrase_key(keyEvent):
             return True
-        if self._reading_detached and keyEvent.keyCode not in (VK_HOME, VK_END, VK_ESCAPE):
+        if (
+            self._reading_detached
+            and not (not self.english_mode and self._is_shift_space(keyEvent))
+            and keyEvent.keyCode not in (VK_HOME, VK_END, VK_ESCAPE)
+        ):
             # Editing away from the reading preserves its visible symbols.
             at_start = self.focus_index == -1
             self._reading_detached = False
@@ -587,6 +618,19 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return True
         if self.english_mode:
             return False
+        if self._is_shift_space(keyEvent):
+            # Toggle character width without disturbing any active composition,
+            # unfinished reading, or candidate window.
+            self._phrase_shift_chord = True
+            repeat_count = getattr(keyEvent, "repeatCount", 1) or 1
+            if repeat_count <= 1 and not self._shift_space_down:
+                self._shift_space_down = True
+                self.held_key_code = VK_SPACE
+                self.full_width_mode = not self.full_width_mode
+                self.showMessage(
+                    "全形模式" if self.full_width_mode else "半形模式", 2
+                )
+            return True
         if keyEvent.keyCode in (VK_HOME, VK_END):
             if not (self.segments or self.session.preedit):
                 return False
@@ -685,6 +729,9 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
 
         if keyEvent.keyCode == VK_SPACE:
             if not self.isComposing():
+                if self.full_width_mode:
+                    self._emit_direct_text("\u3000")
+                    return True
                 return False
             if self.session.preedit:
                 if self.reading_open and self.session.candidates:
@@ -838,7 +885,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return True
 
         unmapped = self._unmapped_ascii(keyEvent)
-        if unmapped is not None and self.isComposing():
+        if unmapped is not None and (self.isComposing() or self.full_width_mode):
             self._emit_or_buffer_literal(unmapped)
             return True
         return False
@@ -846,6 +893,8 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
     def filterKeyUp(self, keyEvent):
         if self.held_key_code == keyEvent.keyCode:
             self.held_key_code = None
+        if keyEvent.keyCode == VK_SPACE:
+            self._shift_space_down = False
         if self.shift_preserved_key_seen:
             # TSF is reporting Shift releases as a preserved key, so handling
             # them here as well would cancel out. TSF is documented to consume
@@ -922,7 +971,9 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
 
     def _candidate_number(self, keyEvent) -> int | None:
         # The right-hand numeric keypad is text input, never a candidate key.
-        if keyEvent.keyCode in NUMPAD_TEXT:
+        # Shift+number is ASCII punctuation (e.g. Shift+1 -> !), not selection
+        # in the conversion candidate window.
+        if self._shift_held(keyEvent) or keyEvent.keyCode in NUMPAD_TEXT:
             return None
         if 0x31 <= keyEvent.keyCode <= 0x39:
             return keyEvent.keyCode - 0x31
@@ -946,6 +997,24 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             keyEvent.isKeyDown(code) for code in (VK_SHIFT, 0xA0, 0xA1)
         )
 
+    @staticmethod
+    def _ctrl_held(keyEvent) -> bool:
+        return any(
+            keyEvent.isKeyDown(code) for code in (VK_CONTROL, 0xA2, 0xA3)
+        )
+
+    @staticmethod
+    def _alt_held(keyEvent) -> bool:
+        return any(
+            keyEvent.isKeyDown(code) for code in (VK_MENU, 0xA4, 0xA5)
+        )
+
+    @staticmethod
+    def _win_held(keyEvent) -> bool:
+        return any(
+            keyEvent.isKeyDown(code) for code in (0x5B, 0x5C)
+        )
+
     def _ctrl_punctuation(self, keyEvent) -> str | None:
         """Chinese punctuation, following Microsoft Bopomofo's Ctrl convention.
 
@@ -958,8 +1027,30 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             (keyEvent.keyCode, self._shift_held(keyEvent))
         )
 
+    def _is_shift_space(self, keyEvent) -> bool:
+        return (
+            keyEvent.keyCode == VK_SPACE
+            and self._shift_held(keyEvent)
+            and not self._ctrl_held(keyEvent)
+            and not self._alt_held(keyEvent)
+            and not self._win_held(keyEvent)
+        )
+
+    def _to_full_width(self, text: str) -> str:
+        """Convert printable ASCII to full-width when full_width_mode is on."""
+        if not self.full_width_mode:
+            return text
+        return "".join(
+            FULL_WIDTH_OVERRIDES.get(
+                ch,
+                chr(ord(ch) + 0xFEE0) if 0x21 <= ord(ch) <= 0x7E else ch,
+            )
+            for ch in text
+        )
+
     def _shift_ascii(self, keyEvent) -> str | None:
-        """The plain ASCII character a shifted non-letter key stands for.
+        """The ASCII (or full-width in full-width mode) character a shifted
+        non-letter key stands for.
 
         Emitted here rather than passed through to the application, because a
         pending composition has to commit first; letting the raw character
@@ -968,16 +1059,20 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
 
         Letters are excluded: Shift+A-Z is the separate temporary-English
         interaction, which emits one English letter without changing mode.
+        Space is excluded: Shift+Space toggles full-width/half-width mode.
         """
         if not self._shift_held(keyEvent):
+            return None
+        if keyEvent.keyCode == VK_SPACE:
             return None
         if 0x41 <= keyEvent.keyCode <= 0x5A:
             return None
         # charCode already reflects the active keyboard layout, so it is
         # preferred; the table only covers hosts that supply none.
         if 0x20 <= keyEvent.charCode <= 0x7E:
-            return chr(keyEvent.charCode)
-        return SHIFTED_ASCII_FALLBACK.get(keyEvent.keyCode)
+            return self._to_full_width(chr(keyEvent.charCode))
+        fallback = SHIFTED_ASCII_FALLBACK.get(keyEvent.keyCode)
+        return self._to_full_width(fallback) if fallback is not None else None
 
     def _unmapped_ascii(self, keyEvent) -> str | None:
         """The character on a key that carries no Bopomofo symbol.
@@ -1004,7 +1099,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         # what an unmapped key prints, and guessing would type the wrong
         # character rather than the nothing it types today.
         if 0x20 <= keyEvent.charCode <= 0x7E:
-            return chr(keyEvent.charCode)
+            return self._to_full_width(chr(keyEvent.charCode))
         return None
 
     def _temporary_english_letter(self, keyEvent) -> str | None:
@@ -1026,9 +1121,10 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         # charCode is what Windows already resolved from the full keyboard
         # state, so it honours Caps Lock and non-US layouts for free.
         if 0x41 <= keyEvent.charCode <= 0x5A or 0x61 <= keyEvent.charCode <= 0x7A:
-            return chr(keyEvent.charCode)
+            return self._to_full_width(chr(keyEvent.charCode))
         letter = chr(keyEvent.keyCode)
-        return letter.lower() if keyEvent.isKeyToggled(VK_CAPITAL) else letter
+        letter = letter.lower() if keyEvent.isKeyToggled(VK_CAPITAL) else letter
+        return self._to_full_width(letter)
 
     def _emit_temporary_english(self, letter: str) -> None:
         """Replace an unfinished reading with one temporary ASCII letter."""
