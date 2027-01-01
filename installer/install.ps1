@@ -113,6 +113,82 @@ function Stop-FastBopomofoHelperAndPanel {
     }
 }
 
+function Write-FastBopomofoFallbackLauncher {
+    param(
+        [Parameter(Mandatory = $true)][string]$PanelDirectory
+    )
+    $fallbackPath = Join-Path $PanelDirectory "launch_panel_fallback.vbs"
+    $lines = @(
+        'Option Explicit',
+        'Dim fso, shell, panelDir, windir, powershell, mode, launchScript, panelScript, cmd',
+        'Set fso = CreateObject("Scripting.FileSystemObject")',
+        'Set shell = CreateObject("WScript.Shell")',
+        'panelDir = fso.GetParentFolderName(WScript.ScriptFullName)',
+        'windir = shell.ExpandEnvironmentStrings("%WINDIR%")',
+        'powershell = fso.BuildPath(windir, "System32\WindowsPowerShell\v1.0\powershell.exe")',
+        'mode = "panel"',
+        'If WScript.Arguments.Count > 0 Then',
+        '    mode = LCase(WScript.Arguments(0))',
+        'End If',
+        'launchScript = fso.BuildPath(panelDir, "launch_fast_bopomofo.ps1")',
+        'panelScript = fso.BuildPath(panelDir, "FastBopomofoControlPanel.ps1")',
+        'If mode = "desktop" Then',
+        '    If fso.FileExists(launchScript) Then',
+        '        cmd = """" & powershell & """ -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & launchScript & """ -NoPanel"',
+        '        shell.Run cmd, 0, True',
+        '    End If',
+        'End If',
+        'If fso.FileExists(panelScript) Then',
+        '    cmd = """" & powershell & """ -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & panelScript & """"',
+        '    shell.Run cmd, 0, False',
+        'End If'
+    )
+    [IO.File]::WriteAllText($fallbackPath, ($lines -join "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+    return $fallbackPath
+}
+
+function Resolve-FastBopomofoShortcutLaunchSpec {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("panel", "desktop")][string]$Mode,
+        [Parameter(Mandatory = $true)][string]$PimeRoot,
+        [Parameter(Mandatory = $true)][string]$PanelDirectory,
+        [string]$WindowsDirectory = $env:WINDIR
+    )
+    $pythonw = Join-Path $PimeRoot "python\python3\pythonw.exe"
+    $pywLauncher = Join-Path $PanelDirectory "launch_panel.pyw"
+    if ((Test-Path -LiteralPath $pythonw -PathType Leaf) -and
+        (Test-Path -LiteralPath $pywLauncher -PathType Leaf)) {
+        return [pscustomobject]@{
+            Kind       = "pythonw"
+            TargetPath = $pythonw
+            Arguments  = '"' + $pywLauncher + '" ' + $Mode
+        }
+    }
+
+    $wscript = Join-Path $WindowsDirectory "System32\wscript.exe"
+    if (Test-Path -LiteralPath $wscript -PathType Leaf) {
+        $fallbackVbs = Write-FastBopomofoFallbackLauncher -PanelDirectory $PanelDirectory
+        return [pscustomobject]@{
+            Kind       = "wscript"
+            TargetPath = $wscript
+            Arguments  = '//B //Nologo "' + $fallbackVbs + '" ' + $Mode
+        }
+    }
+
+    $powershell = Join-Path $WindowsDirectory "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $targetScript = if ($Mode -eq "desktop") {
+        Join-Path $PanelDirectory "launch_fast_bopomofo.ps1"
+    }
+    else {
+        Join-Path $PanelDirectory "FastBopomofoControlPanel.ps1"
+    }
+    return [pscustomobject]@{
+        Kind       = "powershell"
+        TargetPath = $powershell
+        Arguments  = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $targetScript + '"'
+    }
+}
+
 function Test-FastBopomofoShortcutOwned {
     param(
         [Parameter(Mandatory = $true)][string]$ShortcutPath,
@@ -129,7 +205,8 @@ function Test-FastBopomofoShortcutOwned {
             return $false
         }
         $canonicalModule = [IO.Path]::GetFullPath($ModulePath).TrimEnd("\")
-        if ($combined.IndexOf($canonicalModule, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $escapedModule = [regex]::Escape($canonicalModule)
+        if ($combined -match ("(?i)(?:^|[\s`"])" + $escapedModule + '(?:\\|"|\s|$)')) {
             return $true
         }
         return $combined -match '(?i)\\input_methods\\fast_bopomofo(?:\\|"|\s|$)'
@@ -269,30 +346,31 @@ try {
         $shortcut.Save()
     }
 
-    $controlPanel = Join-Path $targetModule "control_panel\FastBopomofoControlPanel.ps1"
+    $panelDir = Join-Path $targetModule "control_panel"
+    $controlPanel = Join-Path $panelDir "FastBopomofoControlPanel.ps1"
     if (Test-Path -LiteralPath $controlPanel) {
         $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
         $shortcutRoot = Join-Path $programs $productName
         New-Item -ItemType Directory -Path $shortcutRoot -Force | Out-Null
-        $powershell = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $spec = Resolve-FastBopomofoShortcutLaunchSpec -Mode "panel" -PimeRoot $resolvedRoot -PanelDirectory $panelDir
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut((Join-Path $shortcutRoot "極速注音 控制台.lnk"))
-        $shortcut.TargetPath = $powershell
-        $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $controlPanel + '"'
-        $shortcut.WorkingDirectory = Join-Path $targetModule "control_panel"
+        $shortcut.TargetPath = $spec.TargetPath
+        $shortcut.Arguments = $spec.Arguments
+        $shortcut.WorkingDirectory = $panelDir
         $shortcut.Description = "檢視狀態、開關功能、管理個人詞庫與查看按鍵對照"
         $shortcut.Save()
     }
 
-    $launcherScript = Join-Path $targetModule "control_panel\launch_fast_bopomofo.ps1"
+    $launcherScript = Join-Path $panelDir "launch_fast_bopomofo.ps1"
     if (Test-Path -LiteralPath $launcherScript) {
         $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)
-        $powershell = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $spec = Resolve-FastBopomofoShortcutLaunchSpec -Mode "desktop" -PimeRoot $resolvedRoot -PanelDirectory $panelDir
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut((Join-Path $desktop "極速注音.lnk"))
-        $shortcut.TargetPath = $powershell
-        $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $launcherScript + '"'
-        $shortcut.WorkingDirectory = Join-Path $targetModule "control_panel"
+        $shortcut.TargetPath = $spec.TargetPath
+        $shortcut.Arguments = $spec.Arguments
+        $shortcut.WorkingDirectory = $panelDir
         $shortcut.Description = "啟動極速注音並開啟控制台"
         $shortcut.Save()
     }
@@ -354,8 +432,13 @@ try {
         Start-Process -FilePath "explorer.exe" -ArgumentList ('"' + $launcher + '"')
         $pimeWasQuitForTransaction = $false
     }
-    # The candidate-window helper is deliberately NOT started here. Root
-    # install.ps1 starts it after elevation returns, in the user's own session.
+    # A disabled Task Scheduler must not leave the IME without an uninstaller.
+    try {
+        $panelRoot = Join-Path $targetModule 'control_panel'
+        . (Join-Path $panelRoot 'update_tasks.ps1')
+        Register-FastUpdateTasks -PanelRoot $panelRoot
+    }
+    catch { Write-Warning "自動檢查更新排程未建立，仍可手動檢查：$($_.Exception.Message)" }
     Write-Output "Installed: $targetModule"
 }
 catch {

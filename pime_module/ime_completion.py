@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
-from keycodes import VK_CONTROL, VK_TAB
+from keycodes import VK_CONTROL, VK_TAB, VK_LEFT, VK_RIGHT, VK_MENU, VK_RETURN, VK_ESCAPE
+
+from .bopomofo_core.phrase_store import MIN_PHRASE_LENGTH, MAX_PHRASE_LENGTH
 
 from .bopomofo_core.hidden_characters import (
     shared_hidden_characters as HIDDEN_CHARACTERS,
@@ -22,6 +24,82 @@ COMPLETION_MESSAGE_SECONDS = 600
 
 
 class CompletionMixin:
+    _phrase_anchor: int | None = None
+    _phrase_shift_chord = False
+
+    def _phrase_caret(self) -> int:
+        return len(self.segments) if self.focus_index is None else self.focus_index + 1
+
+    def _phrase_message(self, message: str, duration: int) -> None:
+        # A completion may have been dismissed in this same TSF reply.
+        self.currentReply.pop('hideMessage', None)
+        self.showMessage(message, duration)
+
+    def _can_mark_phrase(self) -> bool:
+        return (not self.english_mode and not self.showCandidates and not self.session.preedit
+                and self.replacement_index is None and len(self.segments) >= MIN_PHRASE_LENGTH)
+
+    def _handle_phrase_key(self, event) -> bool:
+        key = event.keyCode
+        marked = self._phrase_anchor is not None
+        shift = self._shift_held(event)
+        if not marked and not (shift and key in (VK_LEFT, VK_RIGHT, VK_TAB)):
+            return False
+        if (not self._can_mark_phrase() or event.isKeyDown(VK_CONTROL)
+                or event.isKeyDown(VK_MENU)):
+            self._phrase_anchor = None
+            return False
+        caret = self._phrase_caret()
+        if shift and key in (VK_LEFT, VK_RIGHT):
+            self._phrase_shift_chord = True
+            if not marked:
+                self._phrase_anchor = caret
+            caret = max(0, min(len(self.segments), caret + (-1 if key == VK_LEFT else 1)))
+            self.focus_index = caret - 1
+            start, end = sorted((self._phrase_anchor, caret))
+            if start == end:
+                self._phrase_anchor = None
+                self.hideMessage()
+            self._render_buffer()
+            if start != end:
+                text = ''.join(s.text for s in self.segments[start:end])
+                self._phrase_message(f'記詞「{text}」 · Enter 送出 · Esc 取消', 60)
+            return True
+        if not (shift and key == VK_TAB or marked and key == VK_RETURN):
+            self._phrase_anchor = None
+            self.hideMessage()
+            if key == VK_ESCAPE:
+                self._render_buffer()
+                return True
+            return False
+        if shift:
+            self._phrase_shift_chord = True
+        start, end = (sorted((self._phrase_anchor, caret)) if marked
+                      else (0, len(self.segments)))
+        parts = self.segments[start:end]
+        if (not MIN_PHRASE_LENGTH <= len(parts) <= MAX_PHRASE_LENGTH
+                or not any(a <= start and end <= b for a, b in self._typable_runs())
+                or any(len(s.text) != 1 or s.text in BOPOMOFO_TEXT for s in parts)):
+            self.showMessage('請用 Shift＋方向鍵選取 2 至 12 個連續中文字', 4)
+            return True
+        text = ''.join(s.text for s in parts)
+        try:
+            self.phrase_store.learn([s.reading for s in parts], text)
+        except OSError:
+            self.showMessage('個人詞庫寫入失敗，請檢查檔案權限', 4)
+            return True
+        for segment in parts:
+            segment.locked = True
+            segment.auto_locked = False
+        self._phrase_anchor = None
+        if key == VK_RETURN:
+            self._commit_buffer()
+        elif self.completion:
+            self.completion_dismissed = self._completion_key(self.completion)
+            self._update_completion()
+        self._phrase_message(f'已記住「{text}」', 2)
+        return True
+
     def _completion_context(self) -> tuple[list[str], list[str]] | None:
         """組字區結尾那一段可以拿來當線索的中文：(讀音, 字)。
 
@@ -56,7 +134,7 @@ class CompletionMixin:
     def _update_completion(self) -> None:
         """每次重繪之後重算提示，有變化才告訴 PIME 顯示或收起提示框。"""
         suggestion = None
-        if self.autocomplete and not self.english_mode:
+        if self.autocomplete and not self.english_mode and self._phrase_anchor is None:
             context = self._completion_context()
             if context is not None:
                 try:

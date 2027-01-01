@@ -158,6 +158,11 @@ $requiredRelativeFiles = @(
     "bopomofo_core\candidate_ui_client.py",
     "control_panel\FastBopomofoControlPanel.ps1",
     "control_panel\launch_fast_bopomofo.ps1",
+    "control_panel\launch_panel.pyw",
+    "control_panel\update_check.ps1",
+    "control_panel\update_tasks.ps1",
+    "control_panel\scheduled_update.ps1",
+    "control_panel\logging.ps1",
     "helper\FastBopomofoCandidateUI.exe",
     "helper\LGPL-2.0.txt"
 )

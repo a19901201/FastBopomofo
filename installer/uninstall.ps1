@@ -118,7 +118,8 @@ function Test-FastBopomofoShortcutOwned {
         }
         if ($ModulePath) {
             $canonicalModule = [IO.Path]::GetFullPath($ModulePath).TrimEnd("\")
-            if ($combined.IndexOf($canonicalModule, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if ($combined.IndexOf($canonicalModule + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $shortcut.WorkingDirectory -eq $canonicalModule) {
                 return $true
             }
         }
@@ -191,8 +192,19 @@ try {
         # Only stop helpers and control panels running from this module path.
         Stop-FastBopomofoHelperAndPanel -ModulePath $targetModule
         Recover-FastBopomofoModuleTransaction -PimeRoot $resolvedRoot | Out-Null
+        $panelRoot = Join-Path $targetModule 'control_panel'
         if (Test-Path -LiteralPath $targetModule) {
             Assert-FastBopomofoInstalledOwner -Path $targetModule
+        }
+        $taskHelper = Join-Path $PSScriptRoot 'update_tasks.ps1'
+        if (-not (Test-Path -LiteralPath $taskHelper -PathType Leaf)) {
+            $taskHelper = Join-Path $panelRoot 'update_tasks.ps1'
+        }
+        if (Test-Path -LiteralPath $taskHelper -PathType Leaf) {
+            . $taskHelper
+            Unregister-FastUpdateTasks -PanelRoot $panelRoot
+        }
+        if (Test-Path -LiteralPath $targetModule) {
             Remove-DirectoryWithRetry -Path $targetModule
         }
     }

@@ -143,11 +143,11 @@ class HelperLaunchTest(unittest.TestCase):
         client.close()
 
 
-class DefaultOnTest(unittest.TestCase):
-    """The mirror ships on; only an explicit false may switch it off.
+class DefaultOffTest(unittest.TestCase):
+    """The mirror ships off; only an explicit JSON boolean true may switch it on.
 
-    The default is safe because a missing or broken helper falls back to
-    PIME's own signed candidate window without affecting typing.
+    A missing or broken helper falls back to PIME's own signed candidate window
+    without affecting typing, but the external helper itself must be an opt-in.
     """
 
     def _config(self, body: str) -> str:
@@ -161,16 +161,27 @@ class DefaultOnTest(unittest.TestCase):
         self.addCleanup(os.unlink, handle.name)
         return handle.name
 
-    def test_missing_config_is_enabled(self):
-        self.assertTrue(mirror_enabled(r"C:\nowhere\candidate-ui.json"))
+    def test_missing_config_is_disabled(self):
+        self.assertFalse(mirror_enabled(r"C:\nowhere\candidate-ui.json"))
 
-    def test_damaged_config_is_enabled(self):
-        # A broken preference must not silently remove the shipped UI; the
-        # helper fallback keeps typing safe either way.
-        self.assertTrue(mirror_enabled(self._config("{not json")))
+    def test_damaged_config_is_disabled(self):
+        self.assertFalse(mirror_enabled(self._config("{not json")))
 
-    def test_missing_key_is_enabled(self):
-        self.assertTrue(mirror_enabled(self._config('{"version": 1}')))
+    def test_missing_key_is_disabled(self):
+        self.assertFalse(mirror_enabled(self._config('{"version": 1}')))
+
+    def test_non_boolean_true_values_are_disabled(self):
+        for body in (
+            '{"enabled": "true"}',
+            '{"enabled": 1}',
+            '{"enabled": [true]}',
+            '{"enabled": {"on": true}}',
+            '{"enabled": null}',
+            "true",
+            "[true]",
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(mirror_enabled(self._config(body)))
 
     def test_explicit_false_is_disabled(self):
         self.assertFalse(mirror_enabled(self._config('{"enabled": false}')))
@@ -179,9 +190,8 @@ class DefaultOnTest(unittest.TestCase):
         self.assertTrue(mirror_enabled(self._config('{"enabled": true}')))
 
     def test_utf8_bom_is_accepted(self):
-        # The toggle script writes this file with Windows PowerShell, which
-        # emits a UTF-8 BOM. Reading it as plain utf-8 made json.load fail and
-        # the swallowed error turned an enabled switch into a disabled one.
+        # A UTF-8 BOM must not hide the explicit opt-in. Reading the file as
+        # plain utf-8 made json.load fail and the swallowed error disabled it.
         import tempfile
 
         handle = tempfile.NamedTemporaryFile(
@@ -202,6 +212,42 @@ class DefaultOnTest(unittest.TestCase):
         client.hide()
         self.assertTrue(client._queue.empty())
         self.assertFalse(client._started)
+        client.close()
+
+    def test_default_client_stays_disabled_without_a_config(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {"APPDATA": root}):
+                client = CandidateUiClient(
+                    pipe_name=r"\\.\pipe\FastBopomofoAbsent",
+                    launch=False,
+                )
+        client.show(["不該送出"], 0)
+        client.hide()
+        self.assertFalse(client.beacon_ready)
+        self.assertTrue(client._queue.empty())
+        self.assertFalse(client._started)
+        client.close()
+
+    def test_default_client_is_enabled_by_explicit_true_in_appdata(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            folder = os.path.join(root, "FastBopomofo")
+            os.makedirs(folder)
+            with open(
+                os.path.join(folder, "candidate-ui.json"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write('{"enabled": true}')
+            with mock.patch.dict(os.environ, {"APPDATA": root}):
+                client = CandidateUiClient(
+                    pipe_name=r"\\.\pipe\FastBopomofoAbsent",
+                    launch=False,
+                )
+        self.assertTrue(client._enabled)
         client.close()
 
 

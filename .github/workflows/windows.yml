@@ -58,6 +58,12 @@ jobs:
       - name: Test PIME restart reports failure honestly
         shell: powershell
         run: .\tests\restart_pime_smoke.ps1
+      - name: Check opt-in candidate window preference
+        shell: powershell
+        run: ./tests/candidate_preference_smoke.ps1
+      - name: Test scheduled checks and update preferences
+        shell: powershell
+        run: ./tests/update_schedule_smoke.ps1
       - name: Test every control panel button is clickable without error
         shell: powershell
         run: .\tests\control_panel_buttons_smoke.ps1
@@ -113,6 +119,11 @@ jobs:
         env:
           PIME_ROOT: ${{ github.workspace }}/pime-ci
         run: python tests/pime_adapter_smoke.py
+      - name: Check native candidate grid navigation
+        shell: powershell
+        env:
+          PIME_ROOT: ${{ github.workspace }}/pime-ci
+        run: python tests/candidate_navigation_smoke.py
       - name: Audit every reading in the index
         shell: powershell
         env:
@@ -233,6 +244,17 @@ jobs:
       - name: Verify installer package
         shell: powershell
         run: ./tests/verify_installer.ps1
+      - name: Provide a stable latest download URL
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $source = "release/FastBopomofo-Setup-$env:RELEASE_VERSION.exe"
+          $target = 'release/FastBopomofo-Setup.exe'
+          Copy-Item -LiteralPath $source -Destination $target
+          $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+          if ($hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { throw 'Installer copy mismatch' }
+          Add-Content -LiteralPath release/SHA256SUMS.txt -Value "$hash  FastBopomofo-Setup.exe" -Encoding ascii
       # Release 頁第一眼就要有 EXE 的直接下載連結。版本號由 ime.json 動態決定。
       # 用 pwsh 寫檔：Windows PowerShell 5.1 的 utf8 會加 BOM。
       - name: Write release notes
@@ -257,6 +279,16 @@ jobs:
             "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
             "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
           ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
+          if ($ver -eq '1.1.0') {
+            @(
+              ''
+              '## 本版更新'
+              '- 原生候選框支援四向選字，行程外視窗預設關閉。'
+              '- Shift+Tab 記住組字；Shift+←/→ 選取 2 至 12 字，Enter 記詞並送出。'
+              '- 控制台改善縮放與捷徑啟動，加入原始碼與問題回報連結。'
+              '- 登入後與每日中午自動檢查更新，只通知不安裝，可在控制台關閉。'
+            ) | Add-Content -Path release-notes.md -Encoding utf8NoBOM
+          }
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -267,4 +299,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/FastBopomofo-Setup-${{ steps.version.outputs.version }}.exe
+            release/FastBopomofo-Setup.exe
             release/SHA256SUMS.txt

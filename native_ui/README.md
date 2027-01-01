@@ -1,7 +1,7 @@
 # FastBopomofo native candidate UI
 
 This directory contains the out-of-process candidate window helper for
-FastBopomofo (極速注音).
+FastBopomofo (極速注音). The helper is opt-in. By default PIME renders candidates.
 
 ## Architecture
 

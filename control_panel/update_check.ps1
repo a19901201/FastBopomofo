@@ -4,6 +4,11 @@
 # 格式：  { "enabled": true, "version": 1 }（UTF-8 無 BOM）
 
 $script:FastBopomofoRepo = "a19901201/FastBopomofo"
+$script:FastBopomofoReleasesUrl = "https://github.com/a19901201/FastBopomofo/releases"
+
+function Get-FastBopomofoReleasesUrl {
+    return $script:FastBopomofoReleasesUrl
+}
 
 function Get-FastBopomofoUpdateCheckEnabled {
     param(
@@ -15,8 +20,10 @@ function Get-FastBopomofoUpdateCheckEnabled {
         return $Fallback
     }
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $raw.enabled) { return [bool]$raw.enabled }
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -ne $raw -and $null -ne $raw.enabled -and ($raw.enabled -is [bool])) {
+            return [bool]$raw.enabled
+        }
         return $Fallback
     }
     catch {
@@ -69,20 +76,63 @@ function Invoke-FastBopomofoUpdateCheck {
         [string]$CurrentVersion = "0.0.0",
         [string]$Repo = $script:FastBopomofoRepo,
         [int]$TimeoutSec = 5,
-        [string]$StateRoot
+        [string]$StateRoot,
+        [string]$PreferencePath,
+        [switch]$SkipWhenDisabled
     )
 
-    $releasePage = "https://github.com/$Repo/releases"
+    $releasePage = Get-FastBopomofoReleasesUrl
+    if ($SkipWhenDisabled) {
+        $effectivePrefPath = $PreferencePath
+        if ([string]::IsNullOrWhiteSpace($effectivePrefPath)) {
+            $effectiveStateRoot = if (-not [string]::IsNullOrWhiteSpace($StateRoot)) {
+                $StateRoot
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+                Join-Path $env:APPDATA "FastBopomofo"
+            }
+            else {
+                $null
+            }
+            if ($effectiveStateRoot) {
+                $effectivePrefPath = Join-Path $effectiveStateRoot "update-check.json"
+            }
+        }
+        if (-not (Get-FastBopomofoUpdateCheckEnabled -Path $effectivePrefPath -Fallback $true)) {
+            $disabledMsg = "自動檢查更新已關閉，略過本次檢查。"
+            if (Get-Command Write-FastBopomofoLog -ErrorAction SilentlyContinue) {
+                Write-FastBopomofoLog -Component "update-check" -Level "INFO" -Message $disabledMsg -StateRoot $StateRoot
+            }
+            return @{
+                Ok             = $true
+                Skipped        = $true
+                Reason         = "disabled"
+                TimedOut       = $false
+                HasUpdate      = $false
+                CurrentVersion = $CurrentVersion
+                LatestVersion  = $null
+                ReleaseUrl     = $releasePage
+                Message        = $disabledMsg
+            }
+        }
+    }
+
+    if ($TimeoutSec -lt 1) { $TimeoutSec = 1 }
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
     try {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+        }
+        catch { }
         $headers = @{
             "Accept"     = "application/vnd.github+json"
             "User-Agent" = "FastBopomofo-ControlPanel"
         }
         $response = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get -TimeoutSec $TimeoutSec -ErrorAction Stop
-        $latestTag = [string]$response.tag_name
-        $latestUrl = if ($response.html_url) { [string]$response.html_url } else { $releasePage }
+        $latestTag = if ($null -ne $response -and $null -ne $response.tag_name) { ([string]$response.tag_name).Trim() } else { "" }
+        if ([string]::IsNullOrWhiteSpace($latestTag)) {
+            throw "遠端回應缺少版本標籤。"
+        }
         $hasUpdate = Compare-FastBopomofoUpdate -CurrentVersion $CurrentVersion -LatestTag $latestTag
 
         $message = if ($hasUpdate) {
@@ -98,23 +148,34 @@ function Invoke-FastBopomofoUpdateCheck {
 
         return @{
             Ok             = $true
+            Skipped        = $false
+            Reason         = $null
+            TimedOut       = $false
             HasUpdate      = $hasUpdate
             CurrentVersion = $CurrentVersion
             LatestVersion  = $latestTag
-            ReleaseUrl     = $latestUrl
+            ReleaseUrl     = $releasePage
             Message        = $message
         }
     }
     catch {
+        $exception = $_.Exception
         $statusCode = $null
-        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
+        if ($exception.Response -and $exception.Response.StatusCode) {
+            $statusCode = [int]$exception.Response.StatusCode
         }
-        $message = if ($statusCode -eq 404) {
+        $isTimeout = (
+            ($exception -is [System.TimeoutException]) -or
+            (($exception -is [System.Net.WebException]) -and ($exception.Status -eq [System.Net.WebExceptionStatus]::Timeout))
+        )
+        $message = if ($isTimeout) {
+            "檢查更新逾時（超過 $TimeoutSec 秒）。"
+        }
+        elseif ($statusCode -eq 404) {
             "目前遠端尚未發布正式版本（$Repo）。"
         }
         else {
-            "無法檢查更新：$($_.Exception.Message)"
+            "無法檢查更新：$($exception.Message)"
         }
         $level = if ($statusCode -eq 404) { "INFO" } else { "WARN" }
         if (Get-Command Write-FastBopomofoLog -ErrorAction SilentlyContinue) {
@@ -122,6 +183,9 @@ function Invoke-FastBopomofoUpdateCheck {
         }
         return @{
             Ok             = $false
+            Skipped        = $false
+            Reason         = if ($isTimeout) { "timeout" } else { "error" }
+            TimedOut       = $isTimeout
             HasUpdate      = $false
             CurrentVersion = $CurrentVersion
             LatestVersion  = $null

@@ -2,25 +2,24 @@
 
 [![Windows checks](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml/badge.svg)](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml)
 
-專為高速打字與微軟新注音直覺手感打造的 Windows 繁體中文注音輸入法，以 PIME 與 libchewing 為基礎，相容 PIME v1.x 與 v2.0.0-beta6。
+專為高速打字與微軟新注音直覺手感打造的 Windows 繁體中文注音輸入法，以 PIME 與 libchewing 為基礎。
 本專案源自 [sakiwatashi/keyinput123](https://github.com/sakiwatashi/keyinput123)（智慧優先注音，MIT License），保留原有完整授權聲明與第三方元件標示（見 `LICENSE` 與 `THIRD_PARTY_NOTICES.txt`）。
 
-**[下載最新正式版](https://github.com/a19901201/FastBopomofo/releases/latest)** · 本倉庫自 `v1.0.0` 起發行。
+**[直接下載最新版安裝程式](https://github.com/a19901201/FastBopomofo/releases/latest/download/FastBopomofo-Setup.exe)** · [更新說明](https://github.com/a19901201/FastBopomofo/releases/latest) · [SHA-256 校驗檔](https://github.com/a19901201/FastBopomofo/releases/latest/download/SHA256SUMS.txt)
 
 ## 下載與安裝
 
-1. 前往 [Releases](https://github.com/a19901201/FastBopomofo/releases) 頁面取得對應版本的
-   安裝程式（發布後會提供 `FastBopomofo-Setup-<版本>.exe` 與用來核對檔案的 `SHA256SUMS.txt`）。
+1. [下載最新版安裝程式](https://github.com/a19901201/FastBopomofo/releases/latest/download/FastBopomofo-Setup.exe)。
 2. 執行安裝程式，允許系統管理員權限。Windows 若跳出 SmartScreen 警告，按
    「其他資訊 → 仍要執行」。
 3. 安裝完成後，請以 `Win+Space` 手動選擇「極速注音」；不會自動設為預設輸入法，
    也不會更動現有語言清單順序。
 
-電腦沒有 PIME 時，安裝程式會一併裝上包內已驗證數位簽章的 PIME 1.3.0；已經有
+電腦沒有 PIME 時，安裝程式會一併裝上包內已驗證數位簽章的 PIME；已經有
 PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」或其他既有輸入法。
 
 **更新**：執行新版安裝程式即可更新本產品，個人學習資料位於 `%APPDATA%\FastBopomofo`；
-不會自動搬移、覆寫或刪除早期 0.9.0 或其他輸入法的既有資料。
+不會自動搬移、覆寫或刪除早期版本或其他輸入法的既有資料。
 
 **移除**：Windows「設定 → 應用程式 → 已安裝的應用程式」解除安裝「極速注音」。
 只移除這個輸入法，不移除共用的 PIME，也不刪除個人學習資料。
@@ -37,7 +36,7 @@ PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」
 - **整段都能改**：還沒送出的文字可以移游標回去改任何一個字。
 - **自動完成**：常打的句子打到一半會提示後半段，按 `Tab` 接上。
 - **常見錯字自動修正**：「以經→已經」「迫不急待→迫不及待」等；你親自選定的字不會被改掉。
-- **輸入法本身不連網、不上傳**：所有學習資料只存在你自己的電腦。
+- **打字不連網**：學習資料保留在本機。自動更新檢查只查詢 GitHub 正式版資訊，不會傳送輸入內容。
 
 選字的運作方式與實測數字見文末〈[選字怎麼運作](#選字怎麼運作)〉。
 
@@ -47,7 +46,7 @@ PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」
 |---|---|
 | 打注音 | 打完一個音自動選第一候選 |
 | `↓` | 開啟候選；左欄 `1–5`、右欄 `6–0`，按數字選字，也可用滑鼠點選 |
-| `→` | 候選下一頁 |
+| `↑` `↓` `←` `→`（候選開啟時） | 移動選字，`Enter` 確認；`PageUp`、`PageDown` 翻頁 |
 | `←` `→`（組字時） | 移動游標，改句子中間的字 |
 | `空白` | 單獨一個注音時補上一聲（`ㄧ→一`）或開啟候選 |
 | `Enter` | 送出畫面上的文字 |
@@ -55,6 +54,8 @@ PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」
 | 短按 `Shift` | 切換中英文 |
 | 按住 `Shift` + 字母 | 暫時輸入英文，不切換模式 |
 | `Tab` | 接上自動完成的提示（沒有提示時照常交給應用程式） |
+| `Shift+Tab` | 記住選取的詞，未選取時記住整段組字，不送出文字 |
+| `Shift+←`、`Shift+→` | 選取 2 至 12 個連續中文字，`Enter` 記詞並送出整句，`Esc` 取消選取 |
 | `Esc` | 收掉自動完成提示 |
 
 中文標點用 `Ctrl`，中英文模式都能用：
@@ -73,16 +74,22 @@ PIME 則保留現有版本，不會降版。不會隱藏或移除「新酷音」
 
 ## 控制台
 
-開始選單「極速注音 → 極速注音 控制台」。六個分頁：
+開始選單「極速注音 → 極速注音 控制台」。從左側選擇功能：
 
 - **狀態** —— PIME、候選視窗輔助程式是否執行，輸入法版本與安裝位置，以及
-  行程外候選視窗、自動完成的開關。
+  行程外候選視窗（預設關閉）、自動完成的開關。
 - **個人詞庫** —— 檢視、搜尋、修改、刪除學到的詞與排名鎖定。執行中的輸入法
   會用記憶體內容覆蓋整個檔案，所以儲存鍵會一併重啟 PIME。
 - **使用說明** —— 操作規則與中文標點對照表。
 - **候選字過濾** —— 決定哪些字不要出現在候選單（見下節）。
 - **同步** —— 在兩台電腦之間合併詞庫（見〈[在兩台電腦之間同步](#在兩台電腦之間同步)〉）。
 - **按鍵配置** —— 自訂每個注音符號在哪個鍵上（見〈[自訂鍵位](#自訂鍵位)〉）。
+
+側欄下方的「開源專案」會開啟 [FastBopomofo 原始碼](https://github.com/a19901201/FastBopomofo)，「回報問題」會開啟 [GitHub 新議題](https://github.com/a19901201/FastBopomofo/issues/new)。請用範例文字說明重現步驟，分享日誌前先移除個人資訊。
+
+### 更新檢查
+
+自動檢查預設開啟。Windows 工作排程器會在開機登入後及每天中午各檢查一次，不必開著控制台。發現新版只會通知，不自動安裝。取消勾選自動檢查並套用後，仍可手動檢查。
 
 ### 候選字過濾
 
@@ -189,14 +196,16 @@ python tools\sync_user_data.py --folder D:\OneDrive\FastBopomofo --dry-run
 `\\.\pipe\FastBopomofo.CandidateUI` 與互斥鎖 `Local\FastBopomofo.CandidateUI`）繪製，
 不塞在載入到每個應用程式的 TSF DLL 裡。所有程式（含遊戲）行程內始終只有 PIME
 原廠簽章 DLL，不會因為未簽章模組被反作弊強制卸載而讓遊戲崩潰。輔助行程失效或
-偵測到前景是防作弊遊戲時會停止服務，PIME 仍可正常選字。此功能預設開啟；要改回
-原廠候選框，在 `%APPDATA%\FastBopomofo\candidate-ui.json` 設定 `{"enabled": false}`
-後重啟 PIME。
+偵測到前景是防作弊遊戲時會停止服務，PIME 仍可正常選字。此功能**預設關閉**，
+一般使用 PIME 原廠候選框；要啟用必須在 `%APPDATA%\FastBopomofo\candidate-ui.json`
+明確寫入 `{"enabled": true}`（僅接受 JSON 布林值 `true`，字串 `"true"`、數字或
+缺少 `enabled` 都視為關閉）後重啟 PIME，也可在控制台「狀態」分頁勾選並套用。
+桌面入口與原始碼安裝不會無條件啟動輔助程式。
 
 啟用輸入法、切換輸入框時不會強制改寫應用程式的 TSF 開關；遊戲、密碼欄位或明確
 停用輸入法的控制項可保持關閉，避免反覆開關造成凍結。
 
-早期 0.9.0 曾與上游共用識別碼與資料。無法判定歸屬時會保留原檔與登錄，不自動搬移
+早期版本曾與上游共用識別碼與資料。無法判定歸屬時會保留原檔與登錄，不自動搬移
 或解除安裝；更新獨立版時，僅會關閉本產品安裝路徑下的舊輔助程式與控制台。
 安裝紀錄位於 `%ProgramData%\FastBopomofo`。
 
@@ -291,7 +300,7 @@ CI 的 `test` 工作跑單元測試、PowerShell 煙霧測試，並在建置 PIM
 
 ```powershell
 .\build_pime_overlay.ps1    # PIME 模組覆蓋層
-.\build_release.ps1         # 正式安裝包（需要 NSIS 3.12）
+.\build_release.ps1         # 正式安裝包（需要 NSIS）
 ```
 
 正式安裝包含解除安裝程式、SHA-256 雜湊及 PIME/libchewing 的第三方授權聲明。
