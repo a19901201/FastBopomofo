@@ -54,16 +54,133 @@ foreach ($file in $allPanelScripts) {
     }
 }
 
-# --- 1c. REBUILD.md 契約：路徑、單實例、候選窗輔助程式 --------------------
+# --- 1c. REBUILD.md 契約：路徑、單實例、候選窗輔助程式、排程更新與側欄 ------
 $shellText = [IO.File]::ReadAllText($shell, [Text.UTF8Encoding]::new($false))
 Assert-True ($shellText -match [regex]::Escape('Join-Path $env:APPDATA "FastBopomofo"')) "控制台沒有使用 %APPDATA%\FastBopomofo"
 Assert-True ($shellText -match [regex]::Escape('Local\FastBopomofo.ControlPanel')) "控制台缺少獨立單實例互斥鎖 Local\FastBopomofo.ControlPanel"
 Assert-True ($shellText -match [regex]::Escape('Local\FastBopomofo.ControlPanel.Wake')) "控制台缺少單實例喚起事件 Local\FastBopomofo.ControlPanel.Wake"
 Assert-True ($shellText -match [regex]::Escape('$panelState.AllowExit')) "控制台退出旗標沒有放在共用狀態 hashtable 中"
-Assert-True ($shellText -match [regex]::Escape('$panelState.UpdateRunspace')) "控制台背景更新 runspace 沒有放在共用狀態 hashtable 中"
-Assert-True ($shellText -match [regex]::Escape('$panelState.UpdateAsync')) "控制台背景更新 async 狀態沒有放在共用狀態 hashtable 中"
-Assert-True ($shellText -match [regex]::Escape('$panelState.LastUpdateUrl')) "控制台更新連結沒有放在共用狀態 hashtable 中"
+Assert-True ($shellText -notmatch '\.Add_Shown\(') "更新已改由 Windows 工作排程處理，控制台不應在 Add_Shown 自動連網檢查更新"
+Assert-True ($shellText -notmatch 'UpdateRunspace|UpdateAsync|\$updateTimer') "控制台仍殘留舊版背景自動更新 runspace/timer"
+Assert-True ($shellText -match [regex]::Escape('Invoke-FastBopomofoUpdateCheck')) "控制台應保留手動檢查更新元件引用"
+Assert-True ($shellText -match [regex]::Escape('KeyPreview = $true')) "控制台應啟用 KeyPreview 以支援全域鍵盤切換"
+Assert-True ($shellText -match [regex]::Escape('AutoScaleMode]::Dpi')) "控制台應啟用 DPI 自動縮放"
 Assert-True ($shellText -notmatch 'PinnedBopomofo|SmartPriority') "控制台入口仍殘留舊識別碼"
+
+# --- 1c-2. 側欄常駐外部連結與實際開啟路徑（不開瀏覽器） ------------------
+$expectedRepoUrl = "https://github.com/a19901201/FastBopomofo"
+$expectedIssueUrl = "https://github.com/a19901201/FastBopomofo/issues/new"
+Assert-True ($shellText -match [regex]::Escape($expectedRepoUrl)) "控制台缺少開源庫網址：$expectedRepoUrl"
+Assert-True ($shellText -match [regex]::Escape($expectedIssueUrl)) "控制台缺少回報問題議題網址：$expectedIssueUrl"
+Assert-True ($shellText -match [regex]::Escape('"開源專案"')) "控制台側欄缺少「開源專案」連結"
+Assert-True ($shellText -match [regex]::Escape('"回報問題"')) "控制台側欄缺少「回報問題」連結"
+Assert-True ($shellText -match [regex]::Escape('SetToolTip($repoLink')) "開源專案連結應設定 tooltip"
+Assert-True ($shellText -match [regex]::Escape('SetToolTip($issueLink')) "回報問題連結應設定 tooltip"
+Assert-True ($shellText -match [regex]::Escape('Keys]::Space')) "側欄外部連結應支援 Space 鍵盤操作"
+
+$shellTokens = $null
+$shellParseErrors = $null
+$shellAst = [System.Management.Automation.Language.Parser]::ParseFile($shell, [ref]$shellTokens, [ref]$shellParseErrors)
+$openLinkAssign = $shellAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $node.Left.VariablePath.UserPath -eq "openExternalLink"
+}, $true)
+Assert-True ($null -ne $openLinkAssign) "在控制台 AST 中找不到 `$openExternalLink 處理程序"
+
+if ($openLinkAssign) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class SmokeDialogWatch {
+    public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    public static string CloseFirstDialog() {
+        string caption = null;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            if (!IsWindowVisible(hWnd)) return true;
+            StringBuilder cls = new StringBuilder(64);
+            GetClassNameW(hWnd, cls, cls.Capacity);
+            if (cls.ToString() != "#32770") return true;
+            StringBuilder text = new StringBuilder(512);
+            GetWindowTextW(hWnd, text, text.Capacity);
+            caption = text.ToString();
+            PostMessageW(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            return false;
+        }, IntPtr.Zero);
+        return caption;
+    }
+}
+"@
+    $invokeExpr = $openLinkAssign.Right.Expression
+    $linkScript = if ($invokeExpr -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                      $invokeExpr.Expression -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+        [scriptblock]::Create($invokeExpr.Expression.ScriptBlock.Extent.Text.Trim('{', '}'))
+    } else { $null }
+    Assert-True ($null -ne $linkScript) "無法解析 `$openExternalLink 實際腳本區塊"
+
+    if ($linkScript) {
+        $script:smokeUrls = New-Object System.Collections.Generic.List[string]
+        $script:smokeThrowStart = $false
+        $script:smokeLogs = New-Object System.Collections.Generic.List[string]
+        $script:smokeDialogCaption = $null
+        $smokeWatchdog = New-Object System.Windows.Forms.Timer
+        $smokeWatchdog.Interval = 150
+        $smokeWatchdog.Add_Tick({
+            $cap = [SmokeDialogWatch]::CloseFirstDialog()
+            if ($cap) { $script:smokeDialogCaption = $cap }
+        })
+        $context = [pscustomobject]@{ StateRoot = $env:TEMP }
+        $panelState = @{
+            WriteLog = {
+                param($Component, $Level, $Message, $StateRoot)
+                $script:smokeLogs.Add("$Level|$Message")
+            }
+        }
+        function global:Start-Process {
+            param([string]$FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, $Verb, $ErrorAction)
+            if ($script:smokeThrowStart) { throw "模擬開啟瀏覽器失敗" }
+            $script:smokeUrls.Add($FilePath)
+            return $null
+        }
+        try {
+            $okRepo = & $linkScript $expectedRepoUrl "開源專案"
+            $okIssue = & $linkScript $expectedIssueUrl "回報問題"
+            Assert-True ($okRepo -eq $true) "開源專案連結處理程序應回傳 true"
+            Assert-True ($okIssue -eq $true) "回報問題連結處理程序應回傳 true"
+            Assert-True ($script:smokeUrls.Count -eq 2 -and $script:smokeUrls[0] -eq $expectedRepoUrl -and $script:smokeUrls[1] -eq $expectedIssueUrl) `
+                "實際送交 Start-Process 的連結不符：$($script:smokeUrls -join ', ')"
+
+            # 無效協定的連結應被拒絕並顯示錯誤回饋，不呼叫 Start-Process
+            $script:smokeDialogCaption = $null
+            $smokeWatchdog.Start()
+            try { $okBad = & $linkScript "http://example.com" "測試連結" } finally { $smokeWatchdog.Stop() }
+            Assert-True ($okBad -eq $false) "非 https 連結應被拒絕並回傳 false"
+            Assert-True ($script:smokeUrls.Count -eq 2) "非 https 連結不應呼叫 Start-Process"
+            Assert-True ($script:smokeDialogCaption -eq "無法開啟連結") "非 https 連結應彈出無法開啟連結回饋，實際：$script:smokeDialogCaption"
+
+            # 開啟失敗時應記錄警告並顯示錯誤回饋
+            $script:smokeThrowStart = $true
+            $script:smokeDialogCaption = $null
+            $smokeWatchdog.Start()
+            try { $okErr = & $linkScript $expectedRepoUrl "開源專案" } finally { $smokeWatchdog.Stop() }
+            Assert-True ($okErr -eq $false) "開啟失敗時應回傳 false"
+            Assert-True ($script:smokeDialogCaption -eq "無法開啟連結") "開啟失敗時應彈出無法開啟連結回饋，實際：$script:smokeDialogCaption"
+            Assert-True (@($script:smokeLogs | Where-Object { $_ -like "WARN|開啟外部連結失敗*" }).Count -ge 1) "開啟失敗時應寫入 WARN 日誌"
+        }
+        finally {
+            $smokeWatchdog.Dispose()
+            Remove-Item -LiteralPath "function:global:Start-Process" -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $launcherText = [IO.File]::ReadAllText($launcher, [Text.UTF8Encoding]::new($false))
 Assert-True ($launcherText -match [regex]::Escape('FastBopomofoControlPanel.ps1')) "桌面入口沒有指向 FastBopomofoControlPanel.ps1"
@@ -255,8 +372,170 @@ Assert-True ($output -notmatch "載入失敗") "正常情況不該有模組載�
 # 少了這一項，20-lexicon 在閉包裡呼叫不到輔助函式的 bug 就矇混過關了。
 Assert-True ($output -match "buildFailures=0") "有模組建構失敗：$output"
 
+# --- 6. 多尺寸、展開收合、最大化還原與模擬 DPI 縮放排版驗證 ----------------
+$layoutSandbox = Join-Path ([IO.Path]::GetTempPath()) ("fastbopomofo-layout-smoke-" + [Guid]::NewGuid().ToString("N"))
+$layoutWrapper = Join-Path $panelRoot ("_layout_smoke_" + [Guid]::NewGuid().ToString("N") + ".ps1")
+$oldAppDataLayout = $env:APPDATA
+$oldLocalAppDataLayout = $env:LOCALAPPDATA
+try {
+    New-Item -ItemType Directory -Path $layoutSandbox -Force | Out-Null
+    $env:APPDATA = $layoutSandbox
+    $env:LOCALAPPDATA = $layoutSandbox
+
+    $shellSource = [IO.File]::ReadAllText($shell, [Text.UTF8Encoding]::new($false))
+    $noShowMarker = "if (`$NoShow) {"
+    $noShowIdx = $shellSource.LastIndexOf($noShowMarker)
+    Assert-True ($noShowIdx -gt 0) "找不到 FastBopomofoControlPanel.ps1 的 -NoShow 區塊，無法執行排版驗證"
+    if ($noShowIdx -gt 0) {
+        [IO.File]::WriteAllText($layoutWrapper, $shellSource.Substring(0, $noShowIdx) + "`r`nreturn `$form", [Text.UTF8Encoding]::new($true))
+        # 傳入 -NoShow 以跳過單實例互斥鎖、喚起事件與啟動備份，確保排版測試完全隔離。
+        $layoutForm = & $layoutWrapper -NoShow
+        try {
+            $layoutForm.Opacity = 0
+            $layoutForm.ShowInTaskbar = $false
+            $layoutForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $layoutForm.Location = New-Object System.Drawing.Point(-3000, -3000)
+            $layoutForm.Show()
+            [System.Windows.Forms.Application]::DoEvents()
+
+            $shellLayout = $layoutForm.Controls[0]
+            $sidebar = $shellLayout.Controls[0]
+            $mainArea = $shellLayout.Controls[1]
+            $headerPanel = $mainArea.Controls[0]
+            $contentHost = $mainArea.Controls[1]
+            $brandPanel = $sidebar.Controls[0]
+            $brandBadge = $brandPanel.Controls[0]
+            $navScroll = $sidebar.Controls[2]
+            $navList = $navScroll.Controls[0]
+            $sidebarFooter = $sidebar.Controls[3]
+            $linksRow = $sidebarFooter.Controls[1]
+
+            $statusPage = ($contentHost.Controls | Where-Object { $_.Visible } | Select-Object -First 1).Controls[0]
+            $scrollHost = $statusPage.Controls[0]
+            $actionBar = $statusPage.Controls[1]
+            $contentStack = $scrollHost.Controls[0]
+            $summaryCard = $contentStack.Controls[0]
+            $diagCard = $contentStack.Controls[2]
+            $diagHeader = $diagCard.Controls[0]
+            $diagBody = $diagCard.Controls[1]
+            $diagBtn = $diagHeader.Controls[2]
+            $buttons = $actionBar.Controls[0]
+            $onClickMethod = [System.Windows.Forms.Control].GetMethod(
+                "OnClick",
+                [System.Reflection.BindingFlags]::Instance -bor [System.Reflection.BindingFlags]::NonPublic
+            )
+
+            $assertLayoutState = {
+                param([string]$Tag)
+                [System.Windows.Forms.Application]::DoEvents()
+
+                Assert-True ($sidebarFooter.Bottom -le ($sidebar.Height + 1)) `
+                    "[$Tag] 側欄底部超出側欄高度：$($sidebarFooter.Bottom) > $($sidebar.Height)"
+                foreach ($fc in $sidebarFooter.Controls) {
+                    Assert-True ($fc.Right -le ($sidebarFooter.ClientSize.Width + 1)) `
+                        "[$Tag] 側欄頁尾子控制項 $($fc.GetType().Name) 超出右邊界：$($fc.Right) > $($sidebarFooter.ClientSize.Width)"
+                }
+                foreach ($lk in $linksRow.Controls) {
+                    Assert-True ($lk.Right -le ($linksRow.ClientSize.Width + 1) -and $lk.Bottom -le ($linksRow.ClientSize.Height + 1)) `
+                        "[$Tag] 側欄連結「$($lk.Text)」被裁切"
+                }
+                Assert-True (-not $navScroll.HorizontalScroll.Visible) "[$Tag] 側欄導覽不應出現水平捲軸"
+                foreach ($nr in $navList.Controls) {
+                    $nb = $nr.Controls[1]
+                    $needNavW = [System.Windows.Forms.TextRenderer]::MeasureText($nb.Text, $nb.Font).Width + $nb.Padding.Horizontal
+                    Assert-True ($needNavW -le ($nb.Width + 2)) "[$Tag] 側欄標籤「$($nb.Text)」文字過窄可能被裁切"
+                }
+                Assert-True ([Math]::Abs($brandBadge.Width - $brandBadge.Height) -le 1) `
+                    "[$Tag] 品牌徽章應保持正方形：$($brandBadge.Width)x$($brandBadge.Height)"
+
+                $hdrStack = $headerPanel.Controls[0]
+                $hdrBadge = $headerPanel.Controls[1]
+                Assert-True ($hdrBadge.Right -le ($headerPanel.ClientSize.Width + 1)) `
+                    "[$Tag] 標題列頁碼徽章超出右邊界"
+                Assert-True ($hdrStack.Right -le ($hdrBadge.Left + 1)) `
+                    "[$Tag] 標題列文字與頁碼徽章重疊"
+
+                Assert-True (-not $scrollHost.HorizontalScroll.Visible) `
+                    "[$Tag] 狀態頁出現水平捲軸（stackW=$($contentStack.Width), scrollClientW=$($scrollHost.ClientSize.Width)）"
+                $minStackFill = $scrollHost.ClientSize.Width - $scrollHost.Padding.Horizontal - 20
+                Assert-True ($contentStack.Width -ge $minStackFill) `
+                    "[$Tag] 狀態頁卡片未填滿可用寬度（stackW=$($contentStack.Width), scrollClientW=$($scrollHost.ClientSize.Width)）"
+                for ($ci = 0; $ci -lt $contentStack.Controls.Count; $ci++) {
+                    $cardCtrl = $contentStack.Controls[$ci]
+                    Assert-True ($cardCtrl.Right -le ($scrollHost.ClientSize.Width + 1)) `
+                        "[$Tag] 卡片 $ci 超出 scrollHost 可視寬度"
+                }
+                foreach ($cell in $summaryCard.Controls) {
+                    Assert-True ($cell.Right -le ($summaryCard.ClientSize.Width + 1) -and $cell.Bottom -le ($summaryCard.ClientSize.Height + 1)) `
+                        "[$Tag] 摘要卡儲存格超出邊界"
+                    foreach ($lbl in $cell.Controls) {
+                        $mw = [System.Windows.Forms.TextRenderer]::MeasureText($lbl.Text, $lbl.Font).Width
+                        Assert-True ($mw -le ($cell.ClientSize.Width + 2)) `
+                            "[$Tag] 摘要卡文字「$($lbl.Text)」被裁切"
+                    }
+                }
+                Assert-True ($diagBtn.Right -le ($diagHeader.ClientSize.Width + 1)) `
+                    "[$Tag] 診斷展開按鈕超出標題列右邊界"
+                if ($diagBody.Visible) {
+                    Assert-True ($diagBody.Height -ge 300) "[$Tag] 展開後診斷區塊過矮：$($diagBody.Height)"
+                }
+                else {
+                    Assert-True ($diagCard.RowStyles[1].Height -le 1) "[$Tag] 收合時診斷列高應為 0，實際 $($diagCard.RowStyles[1].Height)"
+                }
+                foreach ($b in $buttons.Controls) {
+                    Assert-True ($b.Right -le ($buttons.ClientSize.Width + 1) -and $b.Bottom -le ($buttons.ClientSize.Height + 1) -and ($buttons.Top + $b.Bottom) -le ($actionBar.ClientSize.Height + 1)) `
+                        "[$Tag] 底部按鈕「$($b.Text)」被裁切"
+                }
+            }
+
+            foreach ($expand in @($false, $true)) {
+                if ($expand -and -not $diagBody.Visible) {
+                    $onClickMethod.Invoke($diagBtn, @([EventArgs]::Empty))
+                }
+                foreach ($sz in @(@(800, 560), @(900, 620), @(1020, 700), @(1280, 800), @(800, 560))) {
+                    $layoutForm.Size = New-Object System.Drawing.Size($sz[0], $sz[1])
+                    & $assertLayoutState ("expand=$expand-$($sz[0])x$($sz[1])")
+                }
+            }
+
+            $layoutForm.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
+            & $assertLayoutState "maximized"
+            $layoutForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+            $layoutForm.Size = New-Object System.Drawing.Size(1020, 700)
+            & $assertLayoutState "restored-1020x700"
+
+            # 模擬切換所有側欄分頁，確認標題列與側欄無裁切或重疊
+            for ($pi = 0; $pi -lt $navList.Controls.Count; $pi++) {
+                $navBtn = $navList.Controls[$pi].Controls[1]
+                $onClickMethod.Invoke($navBtn, @([EventArgs]::Empty))
+                [System.Windows.Forms.Application]::DoEvents()
+                $hs = $headerPanel.Controls[0]
+                $hb = $headerPanel.Controls[1]
+                Assert-True ($hb.Right -le ($headerPanel.ClientSize.Width + 1) -and $hs.Right -le ($hb.Left + 1)) `
+                    "[page=$pi] 切換分頁「$($navBtn.Text)」後標題列異常"
+            }
+            # 切回狀態分頁做 1.5x DPI 縮放模擬
+            $onClickMethod.Invoke($navList.Controls[0].Controls[1], @([EventArgs]::Empty))
+            $layoutForm.Scale((New-Object System.Drawing.SizeF(1.5, 1.5)))
+            & $assertLayoutState "scale-1.5x"
+            $layoutForm.Scale((New-Object System.Drawing.SizeF([float](1.0 / 1.5), [float](1.0 / 1.5))))
+            & $assertLayoutState "scale-back-1.0x"
+        }
+        finally {
+            $layoutForm.Close()
+            $layoutForm.Dispose()
+        }
+    }
+}
+finally {
+    $env:APPDATA = $oldAppDataLayout
+    $env:LOCALAPPDATA = $oldLocalAppDataLayout
+    Remove-Item -LiteralPath $layoutWrapper -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $layoutSandbox -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if ($failures.Count -gt 0) {
     foreach ($failure in $failures) { Write-Output "FAIL: $failure" }
     throw "control_panel_smoke 有 $($failures.Count) 項失敗。"
 }
-Write-Output "PASS: 控制台外殼、$moduleCount 個模組、按鍵表與 Python 原始碼一致、壞模組隔離"
+Write-Output "PASS: 控制台外殼、$moduleCount 個模組、按鍵表與 Python 原始碼一致、壞模組隔離、多尺寸與縮放排版"

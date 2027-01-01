@@ -451,11 +451,7 @@ def check_composition_edges():
 def main() -> None:
     with tempfile.TemporaryDirectory() as appdata:
         os.environ["APPDATA"] = appdata
-        # The out-of-process mirror ships enabled. Left at that default, the
-        # shared client would race to connect to any real helper running on
-        # the developing machine and rewrite candidate lists into beacon
-        # blanks mid-smoke. Pin the preference off for the whole run; the
-        # beacon section below enables the flag explicitly on its own.
+        # Keep this sandbox independent of the user's helper preference.
         preference_root = os.path.join(appdata, "FastBopomofo")
         os.makedirs(preference_root, exist_ok=True)
         with open(
@@ -475,13 +471,15 @@ def main() -> None:
         )
 
         # Match Microsoft Bopomofo's vertical-first grid: 1-5 in the left
-        # column, 6-0 in the right column, and no letter selectors.
+        # column, 6-0 in the right column, and no letter selectors. PIME's
+        # libIME2 window paints row-major, so setSelKeys advertises the
+        # interleaved full-page order.
         activation_reply = service.handleRequest(
             {"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False}
         )
         assert "openKeyboard" not in activation_reply
         assert not service.keyboardOpen
-        assert activation_reply["setSelKeys"] == "1234567890"
+        assert activation_reply["setSelKeys"] == "1627384950"
         assert activation_reply["customizeUI"]["candPerRow"] == 2
         assert activation_reply["customizeUI"]["candFontSize"] == 16
 
@@ -1228,7 +1226,7 @@ def main() -> None:
         assert "openKeyboard" not in terminated_reply
         assert not mode_service.english_mode
 
-        # Shift+Tab, Shift+F1-F12, Ctrl+Shift and Alt+Shift belong to the
+        # Outside composition, Shift+Tab, Shift+F1-F12, Ctrl+Shift and Alt+Shift belong to the
         # application/Windows. The IME must not consume them.
         passthrough_service = FastBopomofoTextService(DummyClient())
         assert filter_key(
@@ -1720,7 +1718,10 @@ def main() -> None:
         assert toggle_ordering_service.english_mode
 
         # The first page contains ten candidates in two vertical-first columns.
-        # Right opens the next page, while Down walks 1-5 then 6-0 and flips.
+        # Logical state stays vertical-first for the helper, while the native
+        # PIME wire payload is transposed to row-major (1/6, 2/7, ..., 5/0).
+        # Right hops across columns of the same row and turns pages from the
+        # right column; Down walks down column 1, then column 2, then flips.
         expanded_service = FastBopomofoTextService(DummyClient())
         press(expanded_service, "g", sequence)  # ㄕ
         press(expanded_service, "4", sequence + 1)  # ˋ
@@ -1731,28 +1732,45 @@ def main() -> None:
         assert open_reply["showCandidates"] is True
         assert len(expanded_service.candidateList) == 10
         first_page = list(expanded_service.candidateList)
+        expected_wire = [
+            first_page[0], first_page[5],
+            first_page[1], first_page[6],
+            first_page[2], first_page[7],
+            first_page[3], first_page[8],
+            first_page[4], first_page[9],
+        ]
+        assert open_reply["candidateList"] == expected_wire
+        assert open_reply["setSelKeys"] == "1627384950"
+        assert open_reply["customizeUI"]["candPerRow"] == 2
+        assert open_reply["candidateCursor"] == 0
         # Right from the left column hops to the same row of the right
         # column (1 to 6), never straight to the next page.
         column_reply = special_key(expanded_service, 0x27, sequence + 3)
         assert column_reply["showCandidates"] is True
         assert expanded_service.candidate_page == 0
         assert expanded_service.candidateCursor == 5
+        assert column_reply["candidateCursor"] == 1
+        assert column_reply["candidateList"] == expected_wire
         assert list(expanded_service.candidateList) == first_page
         # Right from the right column crosses to the next page, same row.
-        special_key(expanded_service, 0x27, sequence + 4)
+        next_page_reply = special_key(expanded_service, 0x27, sequence + 4)
         assert expanded_service.candidate_page == 1
         assert expanded_service.candidateList
         assert expanded_service.candidateList != first_page
         assert expanded_service.candidateCursor == 0
+        assert next_page_reply["candidateCursor"] == 0
         # Left from the left column returns to the right column of page one.
-        special_key(expanded_service, 0x25, sequence + 5)
+        prev_page_reply = special_key(expanded_service, 0x25, sequence + 5)
         assert expanded_service.candidate_page == 0
         assert expanded_service.candidateCursor == 5
+        assert prev_page_reply["candidateCursor"] == 1
+        assert prev_page_reply["candidateList"] == expected_wire
         assert list(expanded_service.candidateList) == first_page
         # Left inside the page walks back to the left column.
-        special_key(expanded_service, 0x25, sequence + 6)
+        left_reply = special_key(expanded_service, 0x25, sequence + 6)
         assert expanded_service.candidate_page == 0
         assert expanded_service.candidateCursor == 0
+        assert left_reply["candidateCursor"] == 0
         # PageDown/PageUp are the dedicated paging keys and land on the
         # first cell, as in Microsoft Bopomofo.
         special_key(expanded_service, 0x22, sequence + 7)  # VK_NEXT
@@ -1766,8 +1784,12 @@ def main() -> None:
         press(down_page_service, "g", sequence + 5)
         press(down_page_service, "4", sequence + 6)
         special_key(down_page_service, 0x28, sequence + 7)
-        for offset in range(10):
-            special_key(down_page_service, 0x28, sequence + 8 + offset)
+        down_wire_cursors = []
+        for offset in range(9):
+            reply = special_key(down_page_service, 0x28, sequence + 8 + offset)
+            down_wire_cursors.append(reply["candidateCursor"])
+        assert down_wire_cursors == [2, 4, 6, 8, 1, 3, 5, 7, 9], down_wire_cursors
+        special_key(down_page_service, 0x28, sequence + 17)
         assert down_page_service.candidate_page == 1
         assert down_page_service.candidateCursor == 0
 
@@ -2895,7 +2917,7 @@ def main() -> None:
         reply = filter_key(hinted, "filterKeyDown", 0x09, sequence)
         assert reply["return"] is True, "有提示時 Tab 沒有被認領，會跑去應用程式"
         reply = filter_key(hinted, "filterKeyDown", 0x09, sequence + 1, shift=True)
-        assert reply["return"] is False, "Shift+Tab 必須交給應用程式"
+        assert reply["return"] is True, "有完整詞組時 Shift+Tab 應可記詞"
         reply = special_key(hinted, 0x09, sequence + 2)
         sequence += 3
         assert not reply.get("commitString"), (
@@ -2911,6 +2933,34 @@ def main() -> None:
         reply = special_key(hinted, 0x0D, sequence)
         sequence += 1
         assert reply["commitString"] == "謝謝您的協助", reply.get("commitString")
+
+        manual, sequence = composing_xiexie(sequence)
+        manual_path = os.path.join(appdata, 'manual-phrases.json')
+        manual.phrase_store = PhraseStore(manual_path)
+        reply = modified_key(manual, 0x09, sequence, shift=True)
+        assert reply['return'] and not reply.get('commitString')
+        assert '謝謝' in reply['showMessage']['message']
+        assert manual.compositionString == '謝謝' and manual.completion is None
+        assert PhraseStore(manual_path).exact(xiexie) == '謝謝'
+        manual.handleRequest({'method': 'onPreservedKey', 'guid': SHIFT_TOGGLE_GUID, 'seqNum': sequence + 1})
+        assert not manual.english_mode and manual.compositionString == '謝謝'
+        assert manual._ranked_phrase_options(0, 2)[0] == '謝謝'
+        sequence = type_readings(manual, rest, sequence + 2)
+        force_composition_text(manual, '謝謝您的協助')
+        for key in (0x25, 0x25, 0x25, 0x27):
+            reply = modified_key(manual, key, sequence, shift=True)
+            sequence += 1
+        assert '協助' in reply['showMessage']['message']
+        reply = special_key(manual, 0x0D, sequence)
+        assert reply['commitString'] == '謝謝您的協助'
+        assert PhraseStore(manual_path).exact(rest[-2:]) == '協助'
+        assert not filter_key(manual, 'filterKeyDown', 0x09, sequence + 1, shift=True)['return']
+        manual, sequence = composing_xiexie(sequence + 2)
+        special_key(manual, 0x24, sequence)
+        modified_key(manual, 0x27, sequence + 1, shift=True)
+        special_key(manual, 0x1B, sequence + 2)
+        assert manual._phrase_anchor is None and manual.compositionString == '謝謝'
+        sequence += 3
 
         # 沒有提示時 Tab 不認領：表單換欄、程式碼縮排都靠它。
         plain, sequence = composing_xiexie(

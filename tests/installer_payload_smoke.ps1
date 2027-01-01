@@ -190,6 +190,12 @@ $shortcutName = "極速注音.lnk"
 $installText = [IO.File]::ReadAllText((Join-Path $installerRoot "install.ps1"), [Text.Encoding]::UTF8)
 $uninstallText = [IO.File]::ReadAllText((Join-Path $installerRoot "uninstall.ps1"), [Text.Encoding]::UTF8)
 $shortcutProblems = @()
+if (-not $installText.Contains('Register-FastUpdateTasks -PanelRoot') -or
+    -not $uninstallText.Contains('Unregister-FastUpdateTasks -PanelRoot') -or
+    -not $packaged.Contains('update_tasks.ps1') -or
+    -not $nsi.Contains('Delete "$INSTDIR\update_tasks.ps1"')) {
+    throw 'Update task registration, unregistration or uninstaller payload is missing.'
+}
 if ($installText -notmatch [regex]::Escape($shortcutName)) {
     $shortcutProblems += "install.ps1 does not create desktop shortcut $shortcutName"
 }
@@ -202,12 +208,121 @@ if ($installText -notmatch "launch_fast_bopomofo\.ps1") {
 if ($installText -notmatch "FastBopomofoControlPanel\.ps1") {
     $shortcutProblems += "install.ps1 does not point control panel shortcut to FastBopomofoControlPanel.ps1"
 }
+if ($installText -notmatch "launch_panel\.pyw") {
+    $shortcutProblems += "install.ps1 does not wire console-less launch_panel.pyw entry point"
+}
+if ($installText -notmatch "Resolve-FastBopomofoShortcutLaunchSpec") {
+    $shortcutProblems += "install.ps1 does not resolve shortcuts via Resolve-FastBopomofoShortcutLaunchSpec"
+}
+if ($installText -notmatch "wscript\.exe" -or $installText -notmatch "launch_panel_fallback\.vbs") {
+    $shortcutProblems += "install.ps1 does not provide a wscript+vbs console-less fallback when pythonw.exe is absent"
+}
+$pywLauncher = Join-Path $projectRoot "control_panel\launch_panel.pyw"
+if (-not (Test-Path -LiteralPath $pywLauncher -PathType Leaf)) {
+    $shortcutProblems += "control_panel\launch_panel.pyw is missing"
+}
+else {
+    $pywText = [IO.File]::ReadAllText($pywLauncher, [Text.Encoding]::UTF8)
+    foreach ($token in @("CREATE_NO_WINDOW", "-STA", "-NoPanel", "FastBopomofoControlPanel.ps1", "launch_fast_bopomofo.ps1")) {
+        if (-not $pywText.Contains($token)) {
+            $shortcutProblems += "launch_panel.pyw is missing '$token'"
+        }
+    }
+}
 $launcherScript = Join-Path $projectRoot "control_panel\launch_fast_bopomofo.ps1"
 if (-not (Test-Path -LiteralPath $launcherScript -PathType Leaf)) {
     Write-Output "NOTE: $launcherScript is not present yet (owned outside installer scope)."
 }
 if ($shortcutProblems.Count -gt 0) {
     throw ("Desktop shortcut wiring is inconsistent:`n  " + ($shortcutProblems -join "`n  "))
+}
+
+# Isolated behavioral checks for shortcut launch resolution and owner validation.
+$installParseErrors = $null
+$installTokens = $null
+$installAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $installerRoot "install.ps1"),
+    [ref]$installTokens,
+    [ref]$installParseErrors
+)
+if ($installParseErrors -and $installParseErrors.Count -gt 0) {
+    throw ("installer/install.ps1 has parse errors: " + $installParseErrors[0].Message)
+}
+foreach ($fnName in @("Write-FastBopomofoFallbackLauncher", "Resolve-FastBopomofoShortcutLaunchSpec", "Test-FastBopomofoShortcutOwned")) {
+    $fnAst = $installAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fnName
+    }, $true)
+    if ($null -eq $fnAst) {
+        throw "installer/install.ps1 is missing function $fnName"
+    }
+    . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+$shortcutTemp = Join-Path ([IO.Path]::GetTempPath()) ("fastbopomofo-shortcut-smoke-" + [Guid]::NewGuid().ToString("N"))
+try {
+    $fakePimeWithPyw = Join-Path $shortcutTemp "pime-with-pyw"
+    $fakePimeNoPyw = Join-Path $shortcutTemp "pime-no-pyw"
+    $fakeModule = Join-Path $fakePimeWithPyw "python\input_methods\fast_bopomofo"
+    $fakePanelDir = Join-Path $fakeModule "control_panel"
+    $fakePyw = Join-Path $fakePimeWithPyw "python\python3\pythonw.exe"
+    $fakePywScript = Join-Path $fakePanelDir "launch_panel.pyw"
+    $fakeOtherModule = Join-Path $fakePimeWithPyw "python\input_methods\fast_bopomofo_other"
+    $fakeOtherPanelDir = Join-Path $fakeOtherModule "control_panel"
+    New-Item -ItemType Directory -Path (Split-Path -Parent $fakePyw), $fakePanelDir, $fakePimeNoPyw, $fakeOtherPanelDir -Force | Out-Null
+    [IO.File]::WriteAllText($fakePyw, "", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText($fakePywScript, "", [Text.Encoding]::ASCII)
+
+    $specPanel = Resolve-FastBopomofoShortcutLaunchSpec -Mode "panel" -PimeRoot $fakePimeWithPyw -PanelDirectory $fakePanelDir
+    $specDesktop = Resolve-FastBopomofoShortcutLaunchSpec -Mode "desktop" -PimeRoot $fakePimeWithPyw -PanelDirectory $fakePanelDir
+    if ($specPanel.Kind -ne "pythonw" -or $specPanel.TargetPath -ne $fakePyw -or $specPanel.Arguments -notmatch 'launch_panel\.pyw"\s+panel$') {
+        throw "Unexpected pythonw panel shortcut spec: $($specPanel | ConvertTo-Json -Compress)"
+    }
+    if ($specDesktop.Kind -ne "pythonw" -or $specDesktop.TargetPath -ne $fakePyw -or $specDesktop.Arguments -notmatch 'launch_panel\.pyw"\s+desktop$') {
+        throw "Unexpected pythonw desktop shortcut spec: $($specDesktop | ConvertTo-Json -Compress)"
+    }
+
+    $specFallbackPanel = Resolve-FastBopomofoShortcutLaunchSpec -Mode "panel" -PimeRoot $fakePimeNoPyw -PanelDirectory $fakePanelDir
+    $specFallbackDesktop = Resolve-FastBopomofoShortcutLaunchSpec -Mode "desktop" -PimeRoot $fakePimeNoPyw -PanelDirectory $fakePanelDir
+    $fallbackVbs = Join-Path $fakePanelDir "launch_panel_fallback.vbs"
+    if ($specFallbackPanel.Kind -ne "wscript" -or $specFallbackPanel.TargetPath -notmatch 'wscript\.exe$' -or -not (Test-Path -LiteralPath $fallbackVbs -PathType Leaf)) {
+        throw "Expected wscript+vbs fallback when pythonw.exe is absent"
+    }
+    if ($specFallbackDesktop.Kind -ne "wscript" -or $specFallbackDesktop.Arguments -notmatch 'launch_panel_fallback\.vbs"\s+desktop$') {
+        throw "Unexpected wscript desktop fallback spec: $($specFallbackDesktop | ConvertTo-Json -Compress)"
+    }
+    $fallbackText = [IO.File]::ReadAllText($fallbackVbs, [Text.Encoding]::ASCII)
+    if ($fallbackText -notmatch '-STA' -or $fallbackText -notmatch '-NoPanel' -or $fallbackText -notmatch 'shell\.Run cmd, 0, True') {
+        throw "Fallback VBS launcher is missing required hidden STA/-NoPanel logic"
+    }
+
+    $wsh = New-Object -ComObject WScript.Shell
+    $ownPywLnk = Join-Path $shortcutTemp "own-pyw.lnk"
+    $ownVbsLnk = Join-Path $shortcutTemp "own-vbs.lnk"
+    $ownPsLnk = Join-Path $shortcutTemp "own-ps.lnk"
+    $siblingLnk = Join-Path $shortcutTemp "sibling.lnk"
+    $foreignPywLnk = Join-Path $shortcutTemp "foreign-pyw.lnk"
+
+    $s = $wsh.CreateShortcut($ownPywLnk); $s.TargetPath = $specDesktop.TargetPath; $s.Arguments = $specDesktop.Arguments; $s.WorkingDirectory = $fakePanelDir; $s.Save()
+    $s = $wsh.CreateShortcut($ownVbsLnk); $s.TargetPath = $specFallbackPanel.TargetPath; $s.Arguments = $specFallbackPanel.Arguments; $s.WorkingDirectory = $fakePanelDir; $s.Save()
+    $s = $wsh.CreateShortcut($ownPsLnk); $s.TargetPath = (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"); $s.Arguments = '-File "' + (Join-Path $fakePanelDir "launch_fast_bopomofo.ps1") + '"'; $s.WorkingDirectory = $fakePanelDir; $s.Save()
+    $s = $wsh.CreateShortcut($siblingLnk); $s.TargetPath = $fakePyw; $s.Arguments = '"' + (Join-Path $fakeOtherPanelDir "launch_panel.pyw") + '" panel'; $s.WorkingDirectory = $fakeOtherPanelDir; $s.Save()
+    $s = $wsh.CreateShortcut($foreignPywLnk); $s.TargetPath = $fakePyw; $s.Arguments = '"C:\unrelated\other_app.pyw"'; $s.WorkingDirectory = "C:\unrelated"; $s.Save()
+
+    foreach ($owned in @($ownPywLnk, $ownVbsLnk, $ownPsLnk)) {
+        if (-not (Test-FastBopomofoShortcutOwned -ShortcutPath $owned -ModulePath $fakeModule)) {
+            throw "Test-FastBopomofoShortcutOwned rejected owned shortcut: $owned"
+        }
+    }
+    foreach ($foreign in @($siblingLnk, $foreignPywLnk)) {
+        if (Test-FastBopomofoShortcutOwned -ShortcutPath $foreign -ModulePath $fakeModule) {
+            throw "Test-FastBopomofoShortcutOwned falsely matched non-owned shortcut: $foreign"
+        }
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $shortcutTemp) {
+        Remove-Item -LiteralPath $shortcutTemp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $contextProblems = @()

@@ -20,31 +20,10 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
         throw "Installation failed with exit code $($process.ExitCode)."
     }
 
-    # Start the candidate-window helper after elevation returns, in the user's
-    # own session, so the tray icon and control panel do not run elevated.
-    $pimeRoot = $null
-    foreach ($registryPath in @("HKLM:\Software\PIME", "HKLM:\Software\WOW6432Node\PIME")) {
-        if (Test-Path -LiteralPath $registryPath) {
-            $candidate = (Get-Item -LiteralPath $registryPath).GetValue("")
-            if ($candidate -and (Test-Path -LiteralPath $candidate)) {
-                $pimeRoot = $candidate
-                break
-            }
-        }
-    }
-    if (-not $pimeRoot) {
-        $pimeRoot = Join-Path ${env:ProgramFiles(x86)} "PIME"
-    }
-    $installedHelper = Join-Path $pimeRoot "python\input_methods\fast_bopomofo\helper\FastBopomofoCandidateUI.exe"
-    if (Test-Path -LiteralPath $installedHelper) {
-        try {
-            Start-Process -FilePath $installedHelper -ErrorAction Stop | Out-Null
-        }
-        catch {
-            Write-Output "Note: could not start the candidate window helper ($($_.Exception.Message))."
-        }
-    }
-
+    # The candidate-window helper is opt-in and is deliberately NOT started
+    # here. It only runs when %APPDATA%\FastBopomofo\candidate-ui.json
+    # explicitly contains {"enabled": true}, which the user can set from the
+    # control panel after installation.
     Write-Output "FastBopomofo installation completed."
     exit 0
 }
@@ -87,6 +66,7 @@ try {
     ) -PayloadFiles @(
         (Join-Path $installerRoot "install.ps1"),
         (Join-Path $installerRoot "module_transaction.ps1"),
+        (Join-Path $projectRoot "control_panel\update_tasks.ps1"),
         (Join-Path $installerRoot "uninstall.ps1"),
         (Join-Path $projectRoot "THIRD_PARTY_NOTICES.txt")
     )

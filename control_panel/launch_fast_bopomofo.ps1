@@ -1,9 +1,9 @@
 ﻿# 桌面捷徑的進入點：把輸入法叫起來，然後打開控制台。
 #
 # 存在的理由是一次真實的困境：控制台被安裝程式關掉之後，使用者沒有地方可以
-# 再打開它。輔助程式由 FastBopomofoCandidateUI.exe 提供，而那支程式要等第一次
-# 打字才會啟動——於是「輸入法不能用」的時候恰好也沒有入口可以點，最需要入口
-# 的時刻入口正好不在。
+# 再打開它。輔助程式由 FastBopomofoCandidateUI.exe 提供，外部候選視窗預設
+# 關閉，只有 %APPDATA%\FastBopomofo\candidate-ui.json 明確寫著 JSON 布林值
+# {"enabled": true} 時才啟動——沒有啟用就不碰輔助程式，控制台仍然照常打開。
 #
 # 所以這支腳本不假設任何東西正在跑，缺什麼補什麼，並且照實回報。
 [CmdletBinding()]
@@ -18,6 +18,21 @@ $ErrorActionPreference = "Stop"
 
 $moduleRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "restart_pime.ps1")
+
+function Get-CandidateUiEnabled {
+    # 與 bopomofo_core/candidate_ui_client.py 的 mirror_enabled 同一規則：
+    # 只有 enabled 是 JSON 布林值 true 才啟用。檔案不存在、JSON 壞掉、缺鍵或
+    # 型別不是布林（例如字串 "true"、數字 1）一律視為關閉。
+    $configPath = Join-Path $env:APPDATA (Join-Path "FastBopomofo" "candidate-ui.json")
+    if (-not (Test-Path -LiteralPath $configPath)) { return $false }
+    try {
+        $raw = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        if (-not $raw.TrimStart().StartsWith('{')) { return $false }
+        $parsed = $raw | ConvertFrom-Json
+        return ($parsed.enabled -is [bool] -and $parsed.enabled)
+    }
+    catch { return $false }
+}
 
 function Get-ProcessesMatchingPath {
     param(
@@ -110,9 +125,13 @@ else {
         $report.Add("PIMELauncher 已在執行（PID $($running.Id -join '、')）。")
     }
 
-    # 3. 候選視窗輔助程式：僅對本產品安裝路徑下的行程進行檢查與關閉，避免誤殺其他安裝。
+    # 3. 候選視窗輔助程式：預設關閉，僅在偏好檔明確寫 enabled: true 時才啟動。
+    #    僅對本產品安裝路徑下的行程進行檢查與關閉，避免誤殺其他安裝。
     $helper = Join-Path $moduleRoot (Join-Path "helper" "FastBopomofoCandidateUI.exe")
-    if (Test-Path -LiteralPath $helper) {
+    if (-not (Get-CandidateUiEnabled)) {
+        $report.Add("行程外候選視窗未啟用（預設使用 PIME 內建候選框）。")
+    }
+    elseif (Test-Path -LiteralPath $helper) {
         $helperRunning = Get-ProcessesMatchingPath -ProcessName "FastBopomofoCandidateUI" -ExecutablePath $helper
         if ($Restart -and $helperRunning.Count -gt 0) {
             $helperRunning | Stop-Process -Force -ErrorAction Ignore
@@ -127,7 +146,7 @@ else {
         }
     }
     else {
-        $report.Add("找不到候選視窗輔助程式（FastBopomofoCandidateUI.exe），將維持一般選字流程。")
+        $report.Add("候選視窗已啟用，但找不到輔助程式（FastBopomofoCandidateUI.exe），將維持一般選字流程。")
     }
 }
 
@@ -141,8 +160,20 @@ if (-not (Test-Path -LiteralPath $panel)) {
     return
 }
 
-# 控制台需要 STA 才能跑 WinForms。這支腳本本身不需要，所以另外開一個行程，
-# 而不是在這裡硬轉——也讓捷徑點下去之後這支可以直接結束。
+# 桌面捷徑與 fallback 入口會傳入 -NoPanel，並由無主控台宿主直接以 -STA 啟動控制台，
+# 避免這裡再二次 Start-Process powershell.exe 閃出黑框。
+# 直接從原始碼執行本腳本時，若已在 STA 直接就地啟動控制台；否則優先交由無主控台的
+# pythonw + launch_panel.pyw 啟動 STA 控制台，最後才退回隱藏的 powershell.exe。
+if ([Threading.Thread]::CurrentThread.GetApartmentState() -eq "STA") {
+    & $panel
+    return
+}
+$pywLauncher = Join-Path $PSScriptRoot "launch_panel.pyw"
+$pythonw = if ($pimeRoot) { Join-Path $pimeRoot (Join-Path "python" (Join-Path "python3" "pythonw.exe")) } else { $null }
+if ($pythonw -and (Test-Path -LiteralPath $pythonw -PathType Leaf) -and (Test-Path -LiteralPath $pywLauncher -PathType Leaf)) {
+    & $pythonw $pywLauncher "panel"
+    return
+}
 $powershell = Join-Path $env:WINDIR (Join-Path "System32" (Join-Path "WindowsPowerShell" (Join-Path "v1.0" "powershell.exe")))
 Start-Process -FilePath $powershell -ArgumentList @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-WindowStyle", "Hidden",

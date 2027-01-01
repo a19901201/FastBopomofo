@@ -135,7 +135,8 @@ $bopomofo = [ordered]@{
         & $line "打過的句子，打到一半時旁邊會提示後半段。"
         & $keys "Tab        接上提示的字（還在組字區，照常可以改，Enter 才送出）"
         & $keys "Esc        收掉提示（有提示時只收提示，不會清掉打了一半的句子）"
-        & $keys "Shift+Tab  永遠交給應用程式"
+        & $keys "Shift+Tab  記住選取的詞或整段組字，不送出文字"
+        & $keys "Shift+←/→  選取 2 至 12 個中文字；Enter 記詞並送出整句，Esc 取消選取"
         & $note "沒有提示時 Tab 照常交給應用程式。同一段後續累計三次以上才會提示；開關與清除在「狀態」分頁。"
 
         & $section "它會記住什麼"
@@ -150,6 +151,11 @@ $bopomofo = [ordered]@{
         & $section "覺得候選字太多"
         & $line "到「候選字過濾」分頁，可以隱藏用不到的冷僻字。"
         & $note "那裡只是隱藏，內建字典沒有被改，設定清掉就全部回來。"
+
+        & $section "候選視窗外觀"
+        & $line "預設使用 PIME 內建的候選框。日式直向的行程外候選視窗是選用功能，預設關閉。"
+        & $note '要啟用可在「狀態」分頁勾選並套用，或在 %APPDATA%\FastBopomofo\candidate-ui.json 明確寫入 {"enabled": true} 後重啟 PIME。'
+        & $note "必須是 JSON 的布林值 true；字串、數字、缺少 enabled 或檔案壞掉都不會啟用。"
 
         & $section "資料放在哪"
         & $keys "%APPDATA%\FastBopomofo"
