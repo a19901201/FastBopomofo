@@ -1,6 +1,8 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [string]$PayloadRoot
+    [string]$PayloadRoot,
+    [switch]$SetAsDefaultInputMethod,
+    [string]$DefaultInputMethodResultFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -216,8 +218,307 @@ function Test-FastBopomofoShortcutOwned {
     }
 }
 
+function Test-FastBopomofoValidUserProfileSid {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][AllowNull()][string]$SidName,
+        [string[]]$AllowAdditionalNames = @()
+    )
+    if ([string]::IsNullOrWhiteSpace($SidName)) {
+        return $false
+    }
+    if ($SidName.IndexOf("_Classes", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $false
+    }
+    if ($SidName -in @("S-1-5-18", "S-1-5-19", "S-1-5-20")) {
+        return $false
+    }
+    if ($AllowAdditionalNames -and ($SidName -in $AllowAdditionalNames)) {
+        return $true
+    }
+    return ($SidName -match '^S-1-5-21-' -or $SidName -match '^S-1-12-1-')
+}
+
+function Get-FastBopomofoLanguageListChewingSnapshot {
+    param(
+        [Parameter(Mandatory = $true)][string]$ChewingTip,
+        [AllowNull()][object[]]$LanguageList = $null,
+        [AllowNull()][scriptblock]$GetLanguageList = $null
+    )
+    try {
+        $languages = if ($null -ne $LanguageList) {
+            @($LanguageList)
+        }
+        elseif ($null -ne $GetLanguageList) {
+            @(& $GetLanguageList)
+        }
+        else {
+            @(Get-WinUserLanguageList -ErrorAction Stop)
+        }
+        $presentTags = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($lang in $languages) {
+            if ($null -eq $lang -or [string]::IsNullOrWhiteSpace([string]$lang.LanguageTag)) {
+                continue
+            }
+            $tag = [string]$lang.LanguageTag
+            if ($tag -notin @("zh-Hant-TW", "zh-TW")) {
+                continue
+            }
+            foreach ($entry in @($lang.InputMethodTips)) {
+                if ($null -ne $entry -and ([string]$entry).Equals($ChewingTip, [StringComparison]::OrdinalIgnoreCase)) {
+                    $presentTags.Add($tag) | Out-Null
+                    break
+                }
+            }
+        }
+        return [pscustomobject]@{
+            Succeeded   = $true
+            PresentTags = $presentTags
+            Error       = ""
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Succeeded   = $false
+            PresentTags = $null
+            Error       = $_.Exception.Message
+        }
+    }
+}
+
+function Remove-FastBopomofoNewlyAddedChewingFromLanguageList {
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Languages,
+        [Parameter(Mandatory = $true)][string]$ChewingTip,
+        [AllowNull()][pscustomobject]$Snapshot,
+        [bool]$IsFirstInstallWithoutPime = $false,
+        [string]$CurrentUserSid = "",
+        [AllowNull()][string]$InteractiveUserSid = $null
+    )
+    $removedTags = New-Object System.Collections.Generic.List[string]
+    $skippedReasons = New-Object System.Collections.Generic.List[string]
+    if (-not $IsFirstInstallWithoutPime) {
+        return [pscustomobject]@{
+            Changed        = $false
+            RemovedTags    = @()
+            SkippedReasons = @("existing_pime")
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($InteractiveUserSid) -or
+        [string]::IsNullOrWhiteSpace($CurrentUserSid) -or
+        -not $InteractiveUserSid.Equals($CurrentUserSid, [StringComparison]::OrdinalIgnoreCase)) {
+        return [pscustomobject]@{
+            Changed        = $false
+            RemovedTags    = @()
+            SkippedReasons = @("different_or_unknown_account")
+        }
+    }
+    if ($null -eq $Snapshot -or -not $Snapshot.Succeeded -or $null -eq $Snapshot.PresentTags) {
+        return [pscustomobject]@{
+            Changed        = $false
+            RemovedTags    = @()
+            SkippedReasons = @("snapshot_unavailable")
+        }
+    }
+
+    $changed = $false
+    foreach ($lang in @($Languages)) {
+        if ($null -eq $lang -or [string]::IsNullOrWhiteSpace([string]$lang.LanguageTag)) {
+            continue
+        }
+        $tag = [string]$lang.LanguageTag
+        if ($tag -notin @("zh-Hant-TW", "zh-TW")) {
+            continue
+        }
+        if ($Snapshot.PresentTags.Contains($tag)) {
+            $skippedReasons.Add("${tag}:preexisting")
+            continue
+        }
+        $tips = @($lang.InputMethodTips)
+        $matching = @($tips | Where-Object {
+            $null -ne $_ -and ([string]$_).Equals($ChewingTip, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($matching.Count -eq 0) {
+            continue
+        }
+        $nonMatching = @($tips | Where-Object {
+            $null -ne $_ -and -not ([string]$_).Equals($ChewingTip, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($nonMatching.Count -eq 0) {
+            # Never remove the sole remaining keyboard/IME entry.
+            $skippedReasons.Add("${tag}:sole_keyboard")
+            continue
+        }
+        foreach ($entryToDrop in $matching) {
+            $lang.InputMethodTips.Remove($entryToDrop) | Out-Null
+            $changed = $true
+        }
+        $removedTags.Add($tag)
+    }
+
+    return [pscustomobject]@{
+        Changed        = $changed
+        RemovedTags    = $removedTags.ToArray()
+        SkippedReasons = $skippedReasons.ToArray()
+    }
+}
+
+function Resolve-FastBopomofoInteractiveUserSid {
+    param(
+        [int]$SessionId = -1,
+        [AllowNull()][scriptblock]$GetSessionExplorerOwnerSids = $null
+    )
+    if ($SessionId -lt 0) {
+        $SessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    }
+    $sids = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    try {
+        if ($null -ne $GetSessionExplorerOwnerSids) {
+            foreach ($candidate in @(& $GetSessionExplorerOwnerSids $SessionId)) {
+                $sidText = [string]$candidate
+                if (Test-FastBopomofoValidUserProfileSid -SidName $sidText) {
+                    $sids.Add($sidText) | Out-Null
+                }
+            }
+        }
+        else {
+            $explorers = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='explorer.exe' AND SessionId=" + $SessionId) -ErrorAction Stop)
+            foreach ($explorer in $explorers) {
+                $owner = Invoke-CimMethod -InputObject $explorer -MethodName GetOwnerSid -ErrorAction Stop
+                if ($owner -and $owner.ReturnValue -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$owner.Sid)) {
+                    $sidText = [string]$owner.Sid
+                    if (Test-FastBopomofoValidUserProfileSid -SidName $sidText) {
+                        $sids.Add($sidText) | Out-Null
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Sid   = $null
+            Error = $_.Exception.Message
+        }
+    }
+
+    if ($sids.Count -eq 1) {
+        foreach ($singleSid in $sids) {
+            return [pscustomobject]@{
+                Sid   = $singleSid
+                Error = ""
+            }
+        }
+    }
+    if ($sids.Count -eq 0) {
+        return [pscustomobject]@{
+            Sid   = $null
+            Error = "找不到目前工作階段的互動式使用者桌面程序 (explorer.exe)"
+        }
+    }
+    return [pscustomobject]@{
+        Sid   = $null
+        Error = "目前工作階段偵測到多個不同的互動式使用者帳號"
+    }
+}
+
+function Set-FastBopomofoDefaultInputMethod {
+    param(
+        [Parameter(Mandatory = $true)][string]$InputTip,
+        [Parameter(Mandatory = $true)][string]$CurrentUserSid,
+        [AllowNull()][string]$InteractiveUserSid = $null,
+        [string]$InteractiveSidError = "",
+        [bool]$TipRegistered = $false,
+        [AllowNull()][scriptblock]$ApplyOverride = $null,
+        [AllowNull()][scriptblock]$GetOverride = $null,
+        [string]$ResultFile = ""
+    )
+    $manualInstructions = "請開啟 Windows「設定」→「時間與語言」→「輸入」→「進階鍵盤設定」→「預設輸入法的覆寫」，手動選擇「極速注音」。"
+    $outcome = $null
+    if (-not $TipRegistered) {
+        $outcome = [pscustomobject]@{
+            Applied    = $false
+            StatusCode = "NOT_REGISTERED"
+            Message    = "極速注音已完成安裝，但尚未確認輸入法設定檔已註冊完成，因此未變更 Windows 預設輸入法。$manualInstructions"
+        }
+    }
+    elseif ([string]::IsNullOrWhiteSpace($InteractiveUserSid)) {
+        $detail = if ($InteractiveSidError) { "（$InteractiveSidError）" } else { "" }
+        $outcome = [pscustomobject]@{
+            Applied    = $false
+            StatusCode = "UNKNOWN_INTERACTIVE_USER"
+            Message    = "極速注音已完成安裝，但無法唯一確認目前桌面登入帳號$detail，為避免改錯帳號，未變更 Windows 預設輸入法。$manualInstructions"
+        }
+    }
+    elseif (-not $InteractiveUserSid.Equals($CurrentUserSid, [StringComparison]::OrdinalIgnoreCase)) {
+        $outcome = [pscustomobject]@{
+            Applied    = $false
+            StatusCode = "DIFFERENT_ACCOUNT"
+            Message    = "極速注音已完成安裝，但偵測到安裝程式以不同的系統管理員帳號提權執行，為避免改錯帳號，未自動變更 Windows 預設輸入法。$manualInstructions"
+        }
+    }
+    else {
+        try {
+            if ($null -ne $ApplyOverride) {
+                & $ApplyOverride $InputTip
+            }
+            else {
+                Set-WinDefaultInputMethodOverride -InputTip $InputTip -ErrorAction Stop
+            }
+            $readback = if ($null -ne $GetOverride) {
+                & $GetOverride
+            }
+            else {
+                Get-WinDefaultInputMethodOverride -ErrorAction Stop
+            }
+            $readbackTip = if ($readback) { [string]$readback.InputMethodTip } else { "" }
+            if ([string]::IsNullOrWhiteSpace($readbackTip) -or
+                -not $readbackTip.Equals($InputTip, [StringComparison]::OrdinalIgnoreCase)) {
+                $observed = if ($readbackTip) { $readbackTip } else { "空白" }
+                $outcome = [pscustomobject]@{
+                    Applied    = $false
+                    StatusCode = "FAILED"
+                    Message    = "極速注音已完成安裝，但讀回驗證 Windows 預設輸入法不一致（實際為：$observed）。安裝不會回滾。$manualInstructions"
+                }
+            }
+            else {
+                $outcome = [pscustomobject]@{
+                    Applied    = $true
+                    StatusCode = "APPLIED"
+                    Message    = "已將極速注音設為 Windows 預設輸入法並完成讀回驗證。"
+                }
+            }
+        }
+        catch {
+            $outcome = [pscustomobject]@{
+                Applied    = $false
+                StatusCode = "FAILED"
+                Message    = "極速注音已完成安裝，但自動設定或驗證 Windows 預設輸入法失敗（$($_.Exception.Message)）。安裝不會回滾。$manualInstructions"
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ResultFile)) {
+        try {
+            $resultDir = Split-Path -Parent $ResultFile
+            if ($resultDir -and -not (Test-Path -LiteralPath $resultDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+            }
+            [IO.File]::WriteAllText($ResultFile, $outcome.StatusCode, [Text.Encoding]::ASCII)
+        }
+        catch {
+            Write-Warning "無法寫入預設輸入法設定結果檔 ($ResultFile)：$($_.Exception.Message)"
+        }
+    }
+    return $outcome
+}
+
 $textServiceGuid = "{35F67E9D-A54D-4177-9697-8B0AB71A9E04}"
 $expectedProfileGuid = "{C9EEDE52-A445-489B-ABEA-A58A16CB90EE}"
+$chewingProfileGuid = "{F80736AA-28DB-423A-92C9-5540F501C939}"
+$chewingTip = "0404:$textServiceGuid$chewingProfileGuid"
+$preChewingSnapshot = $null
+$hadExistingPime = $false
+$interactiveOwner = $null
+$isSameInteractiveAccount = $false
 $moduleName = "fast_bopomofo"
 $logRoot = Join-Path $env:ProgramData "FastBopomofo"
 $logPath = Join-Path $logRoot "install.log"
@@ -262,6 +563,21 @@ try {
         "HKLM:\Software\WOW6432Node\PIME"
     )
     $installRoot = Find-PimeInstallRoot -RegistryPaths $registryPaths
+    $hadExistingPime = [bool]$installRoot
+    $interactiveOwner = Resolve-FastBopomofoInteractiveUserSid
+    $isSameInteractiveAccount = (-not [string]::IsNullOrWhiteSpace($interactiveOwner.Sid)) -and
+        $interactiveOwner.Sid.Equals($identity.User.Value, [StringComparison]::OrdinalIgnoreCase)
+
+    # Only on first-time install with no existing PIME and when running as the
+    # same interactive user account, snapshot the current user's language list
+    # via the Windows API so we can deselect chewing if this install newly adds
+    # it. Never mount Default User, edit other accounts, or touch registry order.
+    if ((-not $hadExistingPime) -and $isSameInteractiveAccount) {
+        $preChewingSnapshot = Get-FastBopomofoLanguageListChewingSnapshot -ChewingTip $chewingTip
+        if (-not $preChewingSnapshot.Succeeded) {
+            Write-Warning "無法拍攝安裝前輸入法清單快照，將保留新酷音輸入法：$($preChewingSnapshot.Error)"
+        }
+    }
 
     # PIME is shared infrastructure. Install the bundled signed version only
     # when no usable PIME is present; never downgrade or replace an existing
@@ -401,13 +717,16 @@ try {
     # existing input method without disturbing them.
     $x86Dll = Join-Path $resolvedRoot "x86\PIMETextService.dll"
     $x64Dll = Join-Path $resolvedRoot "x64\PIMETextService.dll"
+    $pimeRegistrationSucceeded = $false
     if (Test-Path -LiteralPath $x86Dll) {
         & (Join-Path $env:WINDIR "SysWOW64\regsvr32.exe") /s $x86Dll
         if ($LASTEXITCODE -ne 0) { throw "The 32-bit PIME profile registration failed." }
+        $pimeRegistrationSucceeded = $true
     }
     if (Test-Path -LiteralPath $x64Dll) {
         & (Join-Path $env:WINDIR "System32\regsvr32.exe") /s $x64Dll
         if ($LASTEXITCODE -ne 0) { throw "The 64-bit PIME profile registration failed." }
+        $pimeRegistrationSucceeded = $true
     }
 
     # Preserve other input methods, their ordering, and any existing default
@@ -422,12 +741,57 @@ try {
         $languages.Add($language)
         $languageListChanged = $true
     }
+    # Only on first-time install with no existing PIME and the same interactive
+    # user account, remove chewing via the Windows Language List API when it was
+    # newly introduced by this run. Never remove a sole keyboard entry or alter
+    # pre-existing/upgrade installations.
+    if ((-not $hadExistingPime) -and $isSameInteractiveAccount -and $pimeRegistrationSucceeded) {
+        try {
+            $chewingCleanup = Remove-FastBopomofoNewlyAddedChewingFromLanguageList `
+                -Languages @($languages) `
+                -ChewingTip $chewingTip `
+                -Snapshot $preChewingSnapshot `
+                -IsFirstInstallWithoutPime (-not $hadExistingPime) `
+                -CurrentUserSid $identity.User.Value `
+                -InteractiveUserSid $interactiveOwner.Sid
+            if ($chewingCleanup.Changed) {
+                $languageListChanged = $true
+                foreach ($removedTag in $chewingCleanup.RemovedTags) {
+                    Write-Output "Deselected newly added chewing profile from language list: $removedTag"
+                }
+            }
+        }
+        catch {
+            Write-Warning "取消本次新增的新酷音項目時發生錯誤，保留現有語言清單：$($_.Exception.Message)"
+        }
+    }
     if ($language.InputMethodTips -notcontains $tip) {
         $language.InputMethodTips.Add($tip) | Out-Null
         $languageListChanged = $true
     }
     if ($languageListChanged) {
         Set-WinUserLanguageList -LanguageList $languages -Force
+    }
+
+    # Opt-in only: apply default input method override solely when the user
+    # explicitly checked the option in the interactive NSIS wizard, and only
+    # after installation, registration, and language-list append have succeeded.
+    # Failures warn with manual instructions and never roll back the install.
+    if ($SetAsDefaultInputMethod) {
+        $tipReady = $pimeRegistrationSucceeded -and ($null -ne $language) -and ($language.InputMethodTips -contains $tip)
+        $defaultImeOutcome = Set-FastBopomofoDefaultInputMethod `
+            -InputTip $tip `
+            -CurrentUserSid $identity.User.Value `
+            -InteractiveUserSid $interactiveOwner.Sid `
+            -InteractiveSidError $interactiveOwner.Error `
+            -TipRegistered $tipReady `
+            -ResultFile $DefaultInputMethodResultFile
+        if ($defaultImeOutcome.Applied) {
+            Write-Output $defaultImeOutcome.Message
+        }
+        else {
+            Write-Warning $defaultImeOutcome.Message
+        }
     }
 
     # Explorer owns the normal desktop token, so this starts PIME without

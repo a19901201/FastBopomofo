@@ -57,6 +57,7 @@ Get-ChildItem -LiteralPath $pimeModuleRoot -Filter "ime_*.py" -File |
     Copy-Item -Destination $moduleRoot -Force
 
 # Module-level diagnostic and lexicon utilities.
+Copy-RequiredFile (Join-Path $projectRoot "tools\import_ms_ime.py") (Join-Path $moduleRoot "import_ms_ime.py")
 foreach ($name in "feedback-report.ps1", "prune_phrases.py", "list_hidden.py", "usage_stats.py") {
     Copy-RequiredFile (Join-Path $projectRoot $name) (Join-Path $moduleRoot $name)
 }

@@ -36,6 +36,186 @@ $readJsonObject = {
     catch { return $null }
 }
 
+$quoteProcessArgObject = {
+    param([string]$value)
+    if ($null -eq $value -or $value.Length -eq 0) { return '""' }
+    if ($value -notmatch '[\s"]') { return $value }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $value.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+        }
+        elseif ($ch -eq '"') {
+            [void]$sb.Append(('\' * ($backslashes * 2 + 1)))
+            [void]$sb.Append('"')
+            $backslashes = 0
+        }
+        else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append(('\' * $backslashes))
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append(('\' * ($backslashes * 2)))
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+$runImportToolObject = {
+    param(
+        [string]$pythonExe,
+        [string]$toolPath,
+        [string]$filePath,
+        [string]$stateRoot,
+        [bool]$apply,
+        [scriptblock]$quoter
+    )
+    $argItems = @($toolPath, $filePath)
+    if ($apply) { $argItems += "--apply" }
+    $argItems += "--state-root"
+    $argItems += $stateRoot
+    $argLine = (@($argItems | ForEach-Object { & $quoter ([string]$_) }) -join " ")
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $pythonExe
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(60000)) {
+            try { $proc.Kill() } catch { }
+            return @{
+                ExitCode = -1
+                Stdout   = ""
+                Stderr   = "匯入工具執行逾時（超過 60 秒）"
+                TimedOut = $true
+            }
+        }
+        $proc.WaitForExit()
+        $procStdout = $stdoutTask.GetAwaiter().GetResult()
+        $procStderr = $stderrTask.GetAwaiter().GetResult()
+        return @{
+            ExitCode = [int]$proc.ExitCode
+            Stdout   = [string]$procStdout
+            Stderr   = [string]$procStderr
+            TimedOut = $false
+        }
+    }
+    finally {
+        $proc.Dispose()
+    }
+}
+
+$parseImportReportObject = {
+    param($procResult)
+    if ($null -eq $procResult) {
+        return @{ Ok = $false; ErrorText = "匯入工具沒有回傳結果"; Report = $null }
+    }
+    if ($procResult.TimedOut) {
+        return @{ Ok = $false; ErrorText = [string]$procResult.Stderr; Report = $null }
+    }
+    $stdoutLines = @([string]$procResult.Stdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($stdoutLines.Count -eq 0) {
+        $errDetail = if (-not [string]::IsNullOrWhiteSpace([string]$procResult.Stderr)) {
+            ([string]$procResult.Stderr).Trim()
+        }
+        else {
+            "匯入工具沒有輸出結果（結束碼 $($procResult.ExitCode)）"
+        }
+        return @{ Ok = $false; ErrorText = $errDetail; Report = $null }
+    }
+    if ($stdoutLines.Count -ne 1) {
+        return @{
+            Ok        = $false
+            ErrorText = "匯入工具輸出格式無效（預期單行 JSON，實際 $($stdoutLines.Count) 行）"
+            Report    = $null
+        }
+    }
+    $parsed = $null
+    try {
+        $parsed = $stdoutLines[0].Trim() | ConvertFrom-Json
+    }
+    catch {
+        return @{
+            Ok        = $false
+            ErrorText = "匯入工具回傳的 JSON 無法解析：$($_.Exception.Message)"
+            Report    = $null
+        }
+    }
+    if ($null -eq $parsed) {
+        return @{ Ok = $false; ErrorText = "匯入工具回傳空的 JSON"; Report = $null }
+    }
+    $required = @("added", "duplicates", "conflicts", "invalid", "samples", "invalid_lines", "backup", "error")
+    $propNames = @($parsed.PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($field in $required) {
+        if ($propNames -notcontains $field) {
+            return @{
+                Ok        = $false
+                ErrorText = "匯入工具回傳缺少欄位：$field"
+                Report    = $null
+            }
+        }
+    }
+
+    $report = $null
+    try {
+        $sampleItems = if ($null -eq $parsed.samples) { @() } else {
+            @($parsed.samples | Where-Object { $null -ne $_ } | Select-Object -First 5 | ForEach-Object { [string]$_ })
+        }
+        $invalidLineItems = if ($null -eq $parsed.invalid_lines) { @() } else {
+            @($parsed.invalid_lines | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+        }
+        $report = [pscustomobject]@{
+            Added        = [int]$parsed.added
+            Duplicates   = [int]$parsed.duplicates
+            Conflicts    = [int]$parsed.conflicts
+            Invalid      = [int]$parsed.invalid
+            Capacity     = if ($parsed.PSObject.Properties['skipped_capacity']) { [int]$parsed.skipped_capacity } else { 0 }
+            Samples      = @($sampleItems | Where-Object { $null -ne $_ })
+            InvalidLines = @($invalidLineItems | Where-Object { $null -ne $_ })
+            Backup       = [string]$parsed.backup
+            ErrorText    = [string]$parsed.error
+        }
+    }
+    catch {
+        return @{
+            Ok        = $false
+            ErrorText = "匯入工具回傳欄位型別無效：$($_.Exception.Message)"
+            Report    = $null
+        }
+    }
+
+    if ([int]$procResult.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($report.ErrorText)) {
+        $errDetail = if (-not [string]::IsNullOrWhiteSpace($report.ErrorText)) {
+            $report.ErrorText
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$procResult.Stderr)) {
+            ([string]$procResult.Stderr).Trim()
+        }
+        else {
+            "匯入工具執行失敗（結束碼 $($procResult.ExitCode)）"
+        }
+        return @{ Ok = $false; ErrorText = $errDetail; Report = $report }
+    }
+    return @{ Ok = $true; ErrorText = ""; Report = $report }
+}
+
 @{
     Name  = "個人詞庫"
     Order = 20
@@ -53,11 +233,15 @@ $readJsonObject = {
             # 所以兩個輔助工具必須先變成本地變數，否則按下按鈕時會是 $null。
             $readJson = $readJsonObject
             $saveJson = $saveJsonObject
+            $quoteArgFn = $quoteProcessArgObject
+            $runImportToolFn = $runImportToolObject
+            $parseImportReportFn = $parseImportReportObject
             # $Context 是 Build 的參數，不是這個函式的本地變數，所以 GetNewClosure
             # 一樣抓不到它。少了這一行，「儲存並重啟 PIME」與「清理重複片段」按下去
             # 時 $Context 是 $null，& $Context.RestartPime 就會炸——而檔案其實已經
             # 存好了，使用者看到的卻是「儲存失敗」，PIME 也沒有重啟。
             $ctx = $Context
+            $pageState = @{ Dirty = $false }
 
             $page = New-Object System.Windows.Forms.TabPage
             $page.Text = $title
@@ -68,6 +252,7 @@ $readJsonObject = {
             $layout.Dock = "Fill"
             $layout.ColumnCount = 1
             $layout.RowCount = 3
+            [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
             [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
             [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("Percent", 100)))
             [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
@@ -75,7 +260,8 @@ $readJsonObject = {
             $top = New-Object System.Windows.Forms.FlowLayoutPanel
             $top.Dock = "Fill"
             $top.AutoSize = $true
-            $top.WrapContents = $false
+            $top.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $top.WrapContents = $true
             $searchLabel = New-Object System.Windows.Forms.Label
             $searchLabel.Text = "搜尋"
             $searchLabel.AutoSize = $true
@@ -107,63 +293,101 @@ $readJsonObject = {
             $grid.Columns["value"].FillWeight = 45
             $grid.Columns["value"].DefaultCellStyle.Font = $Context.UiFont
 
+            # 底部按鈕改為可換行 FlowLayoutPanel，狀態列獨立一行，避免視窗較窄或高 DPI 時按鈕與訊息遭裁切。
+            $bottomHost = New-Object System.Windows.Forms.TableLayoutPanel
+            $bottomHost.Dock = "Fill"
+            $bottomHost.AutoSize = $true
+            $bottomHost.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $bottomHost.ColumnCount = 1
+            $bottomHost.RowCount = 2
+            $bottomHost.Margin = New-Object System.Windows.Forms.Padding(0)
+            [void]$bottomHost.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+            [void]$bottomHost.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+            [void]$bottomHost.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+
             $bottom = New-Object System.Windows.Forms.FlowLayoutPanel
             $bottom.Dock = "Fill"
             $bottom.AutoSize = $true
-            $bottom.WrapContents = $false
+            $bottom.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $bottom.WrapContents = $true
+            $bottom.Margin = New-Object System.Windows.Forms.Padding(0)
 
             $deleteButton = New-Object System.Windows.Forms.Button
             $deleteButton.Text = "刪除選取的列"
-            $deleteButton.Width = 130
-            $deleteButton.Height = 30
+            $deleteButton.AutoSize = $true
+            $deleteButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $deleteButton.MinimumSize = New-Object System.Drawing.Size(112, 30)
+            $deleteButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $deleteButton.Margin = New-Object System.Windows.Forms.Padding(4)
 
             $saveButton = New-Object System.Windows.Forms.Button
             $saveButton.Text = "儲存並重啟 PIME"
-            $saveButton.Width = 150
-            $saveButton.Height = 30
+            $saveButton.AutoSize = $true
+            $saveButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $saveButton.MinimumSize = New-Object System.Drawing.Size(132, 30)
+            $saveButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $saveButton.Margin = New-Object System.Windows.Forms.Padding(4)
 
             $reloadButton = New-Object System.Windows.Forms.Button
             $reloadButton.Text = "重新載入"
-            $reloadButton.Width = 100
-            $reloadButton.Height = 30
+            $reloadButton.AutoSize = $true
+            $reloadButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $reloadButton.MinimumSize = New-Object System.Drawing.Size(92, 30)
+            $reloadButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $reloadButton.Margin = New-Object System.Windows.Forms.Padding(4)
 
-            # 只有學到的詞需要清理；排名鎖定沒有子字串問題。
+            # 只有學到的詞需要清理與匯入微軟詞庫；排名鎖定沒有子字串或微軟詞庫匯入需求。
             $pruneButton = New-Object System.Windows.Forms.Button
             $pruneButton.Text = "清理重複片段"
-            $pruneButton.Width = 130
-            $pruneButton.Height = 30
+            $pruneButton.AutoSize = $true
+            $pruneButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $pruneButton.MinimumSize = New-Object System.Drawing.Size(112, 30)
+            $pruneButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $pruneButton.Margin = New-Object System.Windows.Forms.Padding(4)
             $pruneButton.Visible = -not $valueIsList
+
+            $importButton = New-Object System.Windows.Forms.Button
+            $importButton.Text = "匯入微軟詞庫"
+            $importButton.AutoSize = $true
+            $importButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $importButton.MinimumSize = New-Object System.Drawing.Size(116, 30)
+            $importButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
+            $importButton.Margin = New-Object System.Windows.Forms.Padding(4)
+            $importButton.Visible = -not $valueIsList
 
             # 備份鈕放在這一頁，因為這裡才是唯一不可取代的資料。輸入法本體、
             # DLL、詞庫索引都能重裝，這些不能。
             $backupButton = New-Object System.Windows.Forms.Button
             $backupButton.Text = "立即備份"
-            $backupButton.Width = 110
-            $backupButton.Height = 30
+            $backupButton.AutoSize = $true
+            $backupButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $backupButton.MinimumSize = New-Object System.Drawing.Size(96, 30)
+            $backupButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $backupButton.Margin = New-Object System.Windows.Forms.Padding(4)
 
             $backupFolderButton = New-Object System.Windows.Forms.Button
             $backupFolderButton.Text = "開啟備份資料夾"
-            $backupFolderButton.Width = 140
-            $backupFolderButton.Height = 30
+            $backupFolderButton.AutoSize = $true
+            $backupFolderButton.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+            $backupFolderButton.MinimumSize = New-Object System.Drawing.Size(124, 30)
+            $backupFolderButton.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
             $backupFolderButton.Margin = New-Object System.Windows.Forms.Padding(4)
 
             $status = New-Object System.Windows.Forms.Label
             $status.AutoSize = $true
-            $status.Margin = New-Object System.Windows.Forms.Padding(12, 10, 4, 4)
+            $status.Dock = "Fill"
+            $status.Margin = New-Object System.Windows.Forms.Padding(4, 4, 4, 2)
             $status.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
 
             [void]$bottom.Controls.Add($deleteButton)
             [void]$bottom.Controls.Add($saveButton)
             [void]$bottom.Controls.Add($reloadButton)
             [void]$bottom.Controls.Add($pruneButton)
+            [void]$bottom.Controls.Add($importButton)
             [void]$bottom.Controls.Add($backupButton)
             [void]$bottom.Controls.Add($backupFolderButton)
-            [void]$bottom.Controls.Add($status)
+            $bottomHost.Controls.Add($bottom, 0, 0)
+            $bottomHost.Controls.Add($status, 0, 1)
 
             # 備份工具跟模組一起安裝，控制台才叫得到它。
             $backupTool = if ($Context.ModuleRoot) {
@@ -227,6 +451,7 @@ $readJsonObject = {
                     }
                     $status.Text = "已載入"
                 }
+                $pageState.Dirty = $false
                 & $render
             }.GetNewClosure()
 
@@ -242,6 +467,7 @@ $readJsonObject = {
                     return
                 }
                 foreach ($key in $keys) { $entries.Remove($key) }
+                $pageState.Dirty = $true
                 & $render
                 $status.Text = "已移除 $($keys.Count) 筆，尚未儲存"
             }.GetNewClosure())
@@ -251,13 +477,310 @@ $readJsonObject = {
                 param($sender, $eventArgs)
                 $row = $grid.Rows[$eventArgs.RowIndex]
                 $key = [string]$row.Cells["reading"].Value
-                if ($entries.Contains($key)) {
-                    $entries[$key] = [string]$row.Cells["value"].Value
+                $newValue = [string]$row.Cells["value"].Value
+                if ($entries.Contains($key) -and $entries[$key] -ne $newValue) {
+                    $entries[$key] = $newValue
+                    $pageState.Dirty = $true
                     $status.Text = "已修改，尚未儲存"
                 }
             }.GetNewClosure())
 
             $reloadButton.Add_Click($load)
+
+            $importButton.Add_Click({
+                if ($grid.IsCurrentCellInEditMode) {
+                    try { [void]$grid.EndEdit() } catch { }
+                }
+
+                $python = if ($ctx.PSObject.Properties["PythonPath"] -and -not [string]::IsNullOrWhiteSpace($ctx.PythonPath)) {
+                    [string]$ctx.PythonPath
+                }
+                elseif ($ctx.PimeRoot) {
+                    Join-Path $ctx.PimeRoot (Join-Path "python" (Join-Path "python3" "python.exe"))
+                }
+                else {
+                    $null
+                }
+                $tool = if ($ctx.ModuleRoot) {
+                    Join-Path $ctx.ModuleRoot "import_ms_ime.py"
+                }
+                else {
+                    $null
+                }
+
+                if (-not $python -or -not (Test-Path -LiteralPath $python)) {
+                    $status.Text = "找不到 PIME 的 Python"
+                    return
+                }
+                if (-not $tool -or -not (Test-Path -LiteralPath $tool)) {
+                    $status.Text = "找不到匯入工具（import_ms_ime.py），請重新安裝"
+                    return
+                }
+
+                $stateRoot = if ($ctx.PSObject.Properties["StateRoot"] -and -not [string]::IsNullOrWhiteSpace($ctx.StateRoot)) {
+                    [string]$ctx.StateRoot
+                }
+                else {
+                    Split-Path -Parent $path
+                }
+
+                $confirmDialog = {
+                    param([string]$message, [string]$caption, [string]$iconKind)
+                    if ($ctx.PSObject.Properties["ConfirmImportAction"] -and $null -ne $ctx.ConfirmImportAction) {
+                        return [bool](& $ctx.ConfirmImportAction $message $caption $iconKind)
+                    }
+                    $icon = switch ($iconKind) {
+                        "Warning" { [System.Windows.Forms.MessageBoxIcon]::Warning }
+                        "Information" { [System.Windows.Forms.MessageBoxIcon]::Information }
+                        default { [System.Windows.Forms.MessageBoxIcon]::Question }
+                    }
+                    $answer = [System.Windows.Forms.MessageBox]::Show(
+                        $message,
+                        $caption,
+                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                        $icon,
+                        [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+                    return ($answer -eq [System.Windows.Forms.DialogResult]::Yes)
+                }
+
+                $showDialog = {
+                    param([string]$message, [string]$caption, [string]$iconKind)
+                    if ($ctx.PSObject.Properties["ShowImportMessage"] -and $null -ne $ctx.ShowImportMessage) {
+                        & $ctx.ShowImportMessage $message $caption $iconKind | Out-Null
+                        return
+                    }
+                    $icon = switch ($iconKind) {
+                        "Warning" { [System.Windows.Forms.MessageBoxIcon]::Warning }
+                        default { [System.Windows.Forms.MessageBoxIcon]::Information }
+                    }
+                    [System.Windows.Forms.MessageBox]::Show(
+                        $message,
+                        $caption,
+                        [System.Windows.Forms.MessageBoxButtons]::OK,
+                        $icon) | Out-Null
+                }
+
+                if ($pageState.Dirty) {
+                    $discardOk = & $confirmDialog `
+                        ("目前有尚未儲存的編輯。匯入成功後會從磁碟重新載入詞庫，這些未儲存的修改將會遺失。`r`n`r`n" +
+                         "要繼續匯入嗎？`r`n（若想保留修改，請選「否」並先按「儲存並重啟 PIME」。）") `
+                        "匯入微軟詞庫" `
+                        "Warning"
+                    if (-not $discardOk) {
+                        $status.Text = "已取消匯入，未儲存的編輯已保留"
+                        return
+                    }
+                }
+
+                $filePath = $null
+                if ($ctx.PSObject.Properties["PickImportFile"] -and $null -ne $ctx.PickImportFile) {
+                    $filePath = [string](& $ctx.PickImportFile)
+                }
+                else {
+                    $openDialog = New-Object System.Windows.Forms.OpenFileDialog
+                    try {
+                        $openDialog.Title = "選擇微軟注音詞庫文字檔"
+                        $openDialog.Filter = "文字檔 (*.txt)|*.txt|所有檔案 (*.*)|*.*"
+                        $openDialog.CheckFileExists = $true
+                        $openDialog.Multiselect = $false
+                        if ($openDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                            $filePath = [string]$openDialog.FileName
+                        }
+                    }
+                    finally {
+                        $openDialog.Dispose()
+                    }
+                }
+
+                if ([string]::IsNullOrWhiteSpace($filePath)) {
+                    $status.Text = "已取消匯入，未變更"
+                    return
+                }
+                if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+                    $status.Text = "找不到指定的匯入檔案：$filePath"
+                    return
+                }
+
+                $previewProc = $null
+                try {
+                    $previewProc = & $runImportToolFn $python $tool $filePath $stateRoot $false $quoteArgFn
+                }
+                catch {
+                    $errText = "匯入預覽失敗：$($_.Exception.Message)"
+                    $status.Text = $errText
+                    & $showDialog $errText "匯入微軟詞庫失敗" "Warning"
+                    return
+                }
+                $previewParsed = & $parseImportReportFn $previewProc
+                if (-not $previewParsed.Ok) {
+                    $errText = "匯入預覽失敗：$($previewParsed.ErrorText)"
+                    $status.Text = $errText
+                    & $showDialog $errText "匯入微軟詞庫失敗" "Warning"
+                    return
+                }
+
+                $preview = $previewParsed.Report
+                $previewLines = New-Object System.Collections.Generic.List[string]
+                $previewLines.Add("預覽結果（尚未寫入）：")
+                $previewLines.Add("  新增：$($preview.Added) 筆")
+                $previewLines.Add("  重複：$($preview.Duplicates) 筆")
+                $previewLines.Add("  衝突：$($preview.Conflicts) 筆")
+                $previewLines.Add("  無效：$($preview.Invalid) 筆")
+                if ($preview.Capacity) { $previewLines.Add("  詞庫已滿，略過 $($preview.Capacity) 筆") }
+                if ($preview.InvalidLines.Count -gt 0) {
+                    $shownInvalid = @($preview.InvalidLines | Select-Object -First 20)
+                    $invalidSuffix = if ($preview.InvalidLines.Count -gt 20) { " 等共 $($preview.InvalidLines.Count) 行" } else { "" }
+                    $previewLines.Add("  無效行號：$($shownInvalid -join '、')$invalidSuffix")
+                }
+                if ($preview.Samples.Count -gt 0) {
+                    $previewLines.Add("")
+                    $previewLines.Add("範例：")
+                    foreach ($sample in $preview.Samples) {
+                        $previewLines.Add("  $sample")
+                    }
+                }
+
+                if ($preview.Added -le 0) {
+                    $previewLines.Add("")
+                    $previewLines.Add("沒有可新增的詞條，未變更詞庫。")
+                    $status.Text = "匯入預覽：新增 0、重複 $($preview.Duplicates)、衝突 $($preview.Conflicts)、無效 $($preview.Invalid)，未變更"
+                    & $showDialog ($previewLines -join "`r`n") "匯入微軟詞庫預覽" "Information"
+                    return
+                }
+
+                $previewLines.Add("")
+                $previewLines.Add("確認後會先暫停 PIME（若正在執行），寫入並自動備份原檔，完成後恢復 PIME 原執行狀態並重新載入詞庫。")
+                $previewLines.Add("確定要執行匯入嗎？")
+
+                $applyConfirmed = & $confirmDialog ($previewLines -join "`r`n") "匯入微軟詞庫預覽" "Question"
+                if (-not $applyConfirmed) {
+                    $status.Text = "已取消匯入，未變更"
+                    return
+                }
+
+                $launcherPath = if ($ctx.PSObject.Properties["LauncherPath"]) { [string]$ctx.LauncherPath } else { $null }
+                $wasRunning = $false
+                if (-not [string]::IsNullOrWhiteSpace($launcherPath)) {
+                    if ($ctx.PSObject.Properties["IsPimeRunning"] -and $null -ne $ctx.IsPimeRunning) {
+                        $wasRunning = [bool](& $ctx.IsPimeRunning $launcherPath)
+                    }
+                    elseif (Get-Command Get-PimeProcesses -ErrorAction Ignore) {
+                        $wasRunning = ((Get-PimeProcesses -LauncherPath $launcherPath).Count -gt 0)
+                    }
+                }
+
+                $applyOutcome = @{
+                    Ran    = $false
+                    Ok     = $false
+                    Report = $null
+                    ErrMsg = ""
+                }
+                $whileStoppedBlock = {
+                    $applyOutcome.Ran = $true
+                    try {
+                        $applyProc = & $runImportToolFn $python $tool $filePath $stateRoot $true $quoteArgFn
+                        $applyParsed = & $parseImportReportFn $applyProc
+                        if (-not $applyParsed.Ok) {
+                            $applyOutcome.ErrMsg = [string]$applyParsed.ErrorText
+                        }
+                        else {
+                            $applyOutcome.Report = $applyParsed.Report
+                            $applyOutcome.Ok = $true
+                        }
+                    }
+                    catch {
+                        $applyOutcome.ErrMsg = $_.Exception.Message
+                    }
+                }
+
+                $restartResult = $null
+                if ($wasRunning) {
+                    if (-not $ctx.PSObject.Properties["RestartPime"] -or $null -eq $ctx.RestartPime) {
+                        $errText = "找不到 Context.RestartPime，無法安全暫停與恢復 PIME，已取消匯入"
+                        $status.Text = $errText
+                        & $showDialog $errText "匯入微軟詞庫失敗" "Warning"
+                        return
+                    }
+                    $restartResult = & $ctx.RestartPime $launcherPath -WhileStopped $whileStoppedBlock
+                    if (-not $applyOutcome.Ran) {
+                        $stopMsg = if ($restartResult -and $restartResult.Message) { [string]$restartResult.Message } else { "PIME 尚未停止" }
+                        $errText = "無法確認 PIME 已停止，已取消匯入：$stopMsg"
+                        $status.Text = $errText
+                        & $showDialog $errText "匯入微軟詞庫失敗" "Warning"
+                        return
+                    }
+                }
+                else {
+                    & $whileStoppedBlock
+                }
+
+                $restartOk = ($null -ne $restartResult -and [bool]$restartResult.Success)
+                $restartMsg = if ($restartResult -and $restartResult.Message) {
+                    [string]$restartResult.Message
+                }
+                elseif ($restartOk) {
+                    "PIME 已重啟。"
+                }
+                else {
+                    "無法確認 PIME 是否已恢復執行，請手動檢查或重新開機。"
+                }
+
+                if (-not $applyOutcome.Ok) {
+                    $failNote = if ($wasRunning) {
+                        " $restartMsg"
+                    }
+                    elseif (-not [string]::IsNullOrWhiteSpace($launcherPath)) {
+                        "（PIME 原先未執行，維持停止狀態）"
+                    }
+                    else {
+                        ""
+                    }
+                    $failText = "匯入失敗：$($applyOutcome.ErrMsg)$failNote"
+                    $status.Text = $failText
+                    & $showDialog $failText "匯入微軟詞庫失敗" "Warning"
+                    return
+                }
+
+                $applyReport = $applyOutcome.Report
+                & $load
+                $backupText = if (-not [string]::IsNullOrWhiteSpace($applyReport.Backup)) { $applyReport.Backup } else { "（無）" }
+                $pimeNote = if ($wasRunning) {
+                    $restartMsg
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($launcherPath)) {
+                    "PIME 原先未執行，維持停止狀態。"
+                }
+                else {
+                    "未偵測到 PIMELauncher.exe，請於需要時手動重啟 PIME。"
+                }
+
+                $status.Text = "已匯入：新增 $($applyReport.Added)、重複 $($applyReport.Duplicates)、衝突 $($applyReport.Conflicts)、無效 $($applyReport.Invalid)。備份：$backupText。$pimeNote"
+
+                $doneLines = New-Object System.Collections.Generic.List[string]
+                $doneLines.Add("匯入完成：")
+                $doneLines.Add("  新增：$($applyReport.Added) 筆")
+                $doneLines.Add("  重複：$($applyReport.Duplicates) 筆")
+                $doneLines.Add("  衝突：$($applyReport.Conflicts) 筆")
+                $doneLines.Add("  無效：$($applyReport.Invalid) 筆")
+                if ($applyReport.Capacity) { $doneLines.Add("  詞庫已滿，略過 $($applyReport.Capacity) 筆") }
+                if ($applyReport.InvalidLines.Count -gt 0) {
+                    $shownInvalid = @($applyReport.InvalidLines | Select-Object -First 20)
+                    $invalidSuffix = if ($applyReport.InvalidLines.Count -gt 20) { " 等共 $($applyReport.InvalidLines.Count) 行" } else { "" }
+                    $doneLines.Add("  無效行號：$($shownInvalid -join '、')$invalidSuffix")
+                }
+                $doneLines.Add("  備份：$backupText")
+                if ($applyReport.Samples.Count -gt 0) {
+                    $doneLines.Add("")
+                    $doneLines.Add("範例：")
+                    foreach ($sample in $applyReport.Samples) {
+                        $doneLines.Add("  $sample")
+                    }
+                }
+                $doneLines.Add("")
+                $doneLines.Add($pimeNote)
+                $doneIcon = if ($wasRunning -and -not $restartOk) { "Warning" } else { "Information" }
+                & $showDialog ($doneLines -join "`r`n") "匯入微軟詞庫" $doneIcon
+            }.GetNewClosure())
 
             # 清理的判斷規則只有一份，寫在 bopomofo_core\phrase_store.py。
             # 這裡呼叫 PIME 的 Python 執行它，而不是在 PowerShell 裡重寫一遍：
@@ -316,6 +839,7 @@ $readJsonObject = {
                         }
                     }
                     & $saveJson $path $payload
+                    $pageState.Dirty = $false
 
                     # 執行中的輸入法把整份詞庫存在記憶體裡，任何一次學習都會用
                     # 記憶體內容覆蓋整個檔案。不重啟 PIME，這次編輯遲早被蓋掉。
@@ -334,7 +858,7 @@ $readJsonObject = {
 
             $layout.Controls.Add($top, 0, 0)
             $layout.Controls.Add($grid, 0, 1)
-            $layout.Controls.Add($bottom, 0, 2)
+            $layout.Controls.Add($bottomHost, 0, 2)
             $page.Controls.Add($layout)
             $page
         }

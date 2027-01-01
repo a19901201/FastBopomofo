@@ -147,6 +147,7 @@ $requiredRelativeFiles = @(
     "icon.ico",
     "keyboard.ico",
     "fast_bopomofo_ime.py",
+    "import_ms_ime.py",
     "ime_completion.py",
     "ime_ranking.py",
     "ime_types.py",
