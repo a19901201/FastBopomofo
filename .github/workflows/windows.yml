@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-release-source:
     if: github.event_name == 'pull_request' && github.base_ref == 'release'
@@ -27,7 +31,7 @@ jobs:
           fi
           echo "OK: PR source is '${HEAD_REPO}:${HEAD_REF}'."
 
-  test:
+  core:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,9 +41,34 @@ jobs:
       - name: Run unit tests
         shell: pwsh
         run: python -m unittest discover -s tests -v
+      - name: Build PIME overlay
+        shell: powershell
+        run: ./build_pime_overlay.ps1
+      - name: Verify PIME overlay
+        shell: powershell
+        run: ./tests/verify_overlay.ps1
+
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Test candidate UI foreground policy
         shell: powershell
         run: .\tests\candidate_ui_policy_smoke.ps1
+      - name: Test every control panel button is clickable without error
+        shell: powershell
+        run: ./tests/control_panel_buttons_smoke.ps1
+
+  installation:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Test installer packages every script it loads
         shell: powershell
         run: .\tests\installer_payload_smoke.ps1
@@ -64,9 +93,23 @@ jobs:
       - name: Test scheduled checks and update preferences
         shell: powershell
         run: ./tests/update_schedule_smoke.ps1
-      - name: Test every control panel button is clickable without error
+      - name: Test health check detects a broken install
         shell: powershell
-        run: .\tests\control_panel_buttons_smoke.ps1
+        run: ./tests/health_check_smoke.ps1
+      - name: Test user data backup rotates and restores
+        shell: powershell
+        run: ./tests/backup_user_data_smoke.ps1
+      - name: Test audit tool reports only what it verified
+        shell: powershell
+        run: ./tests/audit_text_service_smoke.ps1
+
+  panel:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Test control panel shell, modules and keymap parity
         shell: powershell
         run: .\tests\control_panel_smoke.ps1
@@ -79,56 +122,40 @@ jobs:
       - name: Test candidate filter split panes
         shell: powershell
         run: .\tests\hidden_filter_panes_smoke.ps1
-      - name: Test health check detects a broken install
-        shell: powershell
-        run: .\tests\health_check_smoke.ps1
-      - name: Test user data backup rotates and restores
-        shell: powershell
-        run: .\tests\backup_user_data_smoke.ps1
-      - name: Test audit tool reports only what it verified
-        shell: powershell
-        run: .\tests\audit_text_service_smoke.ps1
-      - name: Build PIME overlay
-        shell: powershell
-        run: ./build_pime_overlay.ps1
-      - name: Verify PIME overlay
-        shell: powershell
-        run: ./tests/verify_overlay.ps1
+
+  # Preserve the required check name; skipped jobs must not pass protection.
+  test:
+    needs: [core, native, installation, panel]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Windows suite to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: test "$RESULTS" = 'success,success,success,success'
+
   keys:
-    # 真正按下按鍵、看輸出什麼的測試。音節邊界、按住不放、上下文學習、
-    # 詞頻表、全讀音稽核——這些只有這一份在守，而它們需要 32 位元 Python
-    # 才載得動 libchewing。之前因此只在本機跑：改完轉接層忘了本機跑，CI 會
-    # 全綠而輸入法是壞的。setup-python 給得了 x86，PIME 那兩個檔抓下來就好。
-    #
-    # 路徑一律用正斜線。反斜線寫進 YAML 會在中途被當成跳脫字元吃掉（\t 變成 Tab、\f 變成換頁），而那種壞法在檔案裡看不出來。
     runs-on: windows-latest
+    env:
+      PIME_ROOT: ${{ github.workspace }}/pime-ci
+      PIME_PYTHON: ${{ github.workspace }}/pime-ci/python/python3/python.exe
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          architecture: "x86"
-      - name: Fetch the pinned PIME runtime files
+      - name: Extract the pinned x86 runtime without installing PIME
         shell: powershell
-        run: ./tools/fetch_pime_runtime.ps1 -Destination pime-ci
+        run: ./tools/extract_test_runtime.ps1 -Destination $env:PIME_ROOT
       - name: Build PIME overlay
         shell: powershell
         run: ./build_pime_overlay.ps1
       - name: Test key behaviour end to end
         shell: powershell
-        env:
-          PIME_ROOT: ${{ github.workspace }}/pime-ci
-        run: python tests/pime_adapter_smoke.py
+        run: '& $env:PIME_PYTHON tests/pime_adapter_smoke.py'
       - name: Check native candidate grid navigation
         shell: powershell
-        env:
-          PIME_ROOT: ${{ github.workspace }}/pime-ci
-        run: python tests/candidate_navigation_smoke.py
+        run: '& $env:PIME_PYTHON tests/candidate_navigation_smoke.py'
       - name: Audit every reading in the index
         shell: powershell
-        env:
-          PIME_ROOT: ${{ github.workspace }}/pime-ci
-        run: python tests/pime_all_readings_audit.py
+        run: '& $env:PIME_PYTHON tests/pime_all_readings_audit.py'
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'
@@ -279,7 +306,15 @@ jobs:
             "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
             "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
           ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
-          if ($ver -eq '1.1.1') {
+          if ($ver -eq '1.2.0') {
+            @(
+              ''
+              '## 本版更新'
+              '- 中文模式按 Shift+空白切換全形與半形，例如「！＠＃＄％︿」與「!@#$%^」。'
+              '- Win+空白鍵清單改用「ㄅ＋閃電」。若仍顯示「繁體」，請登出 Windows 後再登入。'
+              '- 初次安裝需要 Windows 10 以上。未安裝 PIME 時隨附官方 PIME 2.0.0-beta6；已有 PIME 則保留原版本。'
+            ) | Add-Content -Path release-notes.md -Encoding utf8NoBOM
+          } elseif ($ver -eq '1.1.1') {
             @(
               ''
               '## 本版更新'

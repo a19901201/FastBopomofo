@@ -29,7 +29,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $overlayRoot = Join-Path $projectRoot "dist\PIME-overlay"
-$pimeInstaller = Join-Path $projectRoot "vendor\PIME-1.3.0-stable-setup.exe"
+$pimeInstaller = Join-Path $projectRoot "vendor\PIME-2.0.0-beta6-setup.exe"
 $formalInstaller = Join-Path $projectRoot "installer\install.ps1"
 foreach ($required in @($pimeInstaller, $formalInstaller)) {
     if (-not (Test-Path -LiteralPath $required)) {

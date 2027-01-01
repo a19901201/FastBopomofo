@@ -1,10 +1,7 @@
 ﻿# 一次跑完所有測試。
 #
-# CI 分成兩個 job：test 跑 64 位元 Python 的單元測試和 PowerShell 煙霧測試，
-# keys 跑真正按下按鍵的那兩支（tests\pime_adapter_smoke.py 與
-# tests\pime_all_readings_audit.py）。後者需要 32 位元 Python 才載得動
-# libchewing，CI 用 setup-python 的 x86 加上 tools\fetch_pime_runtime.ps1
-# 抓下來的 PIME 檔案；本機則直接用 PIME 內建的那一份。
+# CI 由 test 彙整並行測試，keys 從內附 PIME 解出 32 位元 Python 執行
+# 按鍵、選字及全讀音驗證；本機則直接使用已安裝的 PIME。
 #
 # 本機仍然要跑：CI 要推上去才會動，而音節邊界、按住不放、上下文學習、詞頻表
 # 這些只有那兩支在守，改完 fast_bopomofo_ime.py 當場就該知道有沒有壞。
@@ -98,6 +95,9 @@ elseif (-not (Test-Path -LiteralPath $pythonPath)) {
 else {
     Invoke-Step "pime_adapter_smoke.py" {
         & $pythonPath (Join-Path $projectRoot "tests\pime_adapter_smoke.py")
+    } | Out-Null
+    Invoke-Step "candidate_navigation_smoke.py" {
+        & $pythonPath (Join-Path $projectRoot "tests/candidate_navigation_smoke.py")
     } | Out-Null
     if ($SkipSlow) {
         Write-Host "  pime_all_readings_audit.py                     跳過（-SkipSlow，其實只要 0.8 秒）"

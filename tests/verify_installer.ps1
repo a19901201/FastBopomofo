@@ -5,7 +5,7 @@
 #   2. Unpacks the NSIS EXE with 7z into a unique temporary directory (always cleaned up).
 #   3. Confirms installer scripts (install.ps1, uninstall.ps1, module_transaction.ps1)
 #      and bundled license/notice files match their sources byte-for-byte.
-#   4. Confirms payload/PIME-1.3.0-stable-setup.exe and the extracted
+#   4. Confirms payload/PIME-2.0.0-beta6-setup.exe and the extracted
 #      payload/overlay/python/input_methods/fast_bopomofo tree match their sources
 #      (handling 7z extraction variations for NSIS $PLUGINSDIR).
 [CmdletBinding()]
@@ -234,9 +234,9 @@ try {
 
         # Bundled PIME installer
         Assert-FileMatches `
-            -ActualPath (Join-Path $payloadRoot "PIME-1.3.0-stable-setup.exe") `
-            -ExpectedPath (Join-Path $projectRoot "vendor\PIME-1.3.0-stable-setup.exe") `
-            -Label "payload/PIME-1.3.0-stable-setup.exe" `
+            -ActualPath (Join-Path $payloadRoot "PIME-2.0.0-beta6-setup.exe") `
+            -ExpectedPath (Join-Path $projectRoot "vendor\PIME-2.0.0-beta6-setup.exe") `
+            -Label "payload/PIME-2.0.0-beta6-setup.exe" `
             -Problems $problems
 
         # Full overlay tree parity
@@ -271,6 +271,7 @@ try {
         }
 
         $extractedImeJson = Join-Path $extractedModuleRoot "ime.json"
+        Assert-FileMatches -ActualPath (Join-Path $extractedModuleRoot 'keyboard.ico') -ExpectedPath (Join-Path $projectRoot 'pime_module/keyboard.ico') -Label 'payload fast_bopomofo/keyboard.ico' -Problems $problems
         Assert-FileMatches -ActualPath (Join-Path $extractedModuleRoot 'icon.ico') -ExpectedPath (Join-Path $projectRoot 'pime_module/icon.ico') -Label 'payload fast_bopomofo/icon.ico' -Problems $problems
         Assert-FileMatches -ActualPath $extractedImeJson -ExpectedPath $imeJsonPath -Label "payload fast_bopomofo/ime.json" -Problems $problems
         if (Test-Path -LiteralPath $extractedImeJson -PathType Leaf) {
