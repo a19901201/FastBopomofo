@@ -44,6 +44,7 @@ Copy-RequiredFile (Join-Path $pimeModuleRoot "__init__.py") (Join-Path $moduleRo
 
 $imeJsonPath = Join-Path $pimeModuleRoot "ime.json"
 Copy-RequiredFile $imeJsonPath (Join-Path $moduleRoot "ime.json")
+Copy-RequiredFile (Join-Path $pimeModuleRoot "icon.ico") (Join-Path $moduleRoot "icon.ico")
 $imeMeta = Get-Content -LiteralPath $imeJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($imeMeta.guid -ne $expectedGuid) {
     throw "Unexpected profile GUID in pime_module/ime.json: '$($imeMeta.guid)' (expected '$expectedGuid')."

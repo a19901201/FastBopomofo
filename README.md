@@ -1,5 +1,7 @@
 ﻿# 極速注音（FastBopomofo）
 
+<img src="icon.png" width="88" height="88" align="right" alt="極速注音">
+
 [![Windows checks](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml/badge.svg)](https://github.com/a19901201/FastBopomofo/actions/workflows/windows.yml)
 
 專為高速打字與微軟新注音直覺手感打造的 Windows 繁體中文注音輸入法，以 PIME 與 libchewing 為基礎。

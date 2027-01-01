@@ -32,6 +32,8 @@ VIAddVersionKey /LANG=1028 "LegalCopyright" "Copyright (c) 2026-2027 FastBopomof
 !include "x64.nsh"
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\pime_module\icon.ico"
+!define MUI_UNICON "..\pime_module\icon.ico"
 !define MUI_FINISHPAGE_NOAUTOCLOSE
 
 !define MUI_DIRECTORYPAGE_TEXT_TOP "選擇存放解除安裝程式與安裝腳本的資料夾。$\r$\n$\r$\n注意：輸入法本體會安裝到 PIME 所在的位置（由 PIME 自行決定），不會安裝到這裡。這個選擇不會改變輸入法的安裝位置。"
@@ -105,6 +107,7 @@ Section "安裝極速注音" SEC_MAIN
         SW_SHOWNORMAL "" "移除極速注音，保留個人學習資料"
 
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayIcon" "$INSTDIR\Uninstall.exe,0"
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
     WriteRegStr HKLM "${PRODUCT_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
     WriteRegStr HKLM "${PRODUCT_KEY}" "InstallLocation" "$INSTDIR"

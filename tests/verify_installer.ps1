@@ -271,6 +271,7 @@ try {
         }
 
         $extractedImeJson = Join-Path $extractedModuleRoot "ime.json"
+        Assert-FileMatches -ActualPath (Join-Path $extractedModuleRoot 'icon.ico') -ExpectedPath (Join-Path $projectRoot 'pime_module/icon.ico') -Label 'payload fast_bopomofo/icon.ico' -Problems $problems
         Assert-FileMatches -ActualPath $extractedImeJson -ExpectedPath $imeJsonPath -Label "payload fast_bopomofo/ime.json" -Problems $problems
         if (Test-Path -LiteralPath $extractedImeJson -PathType Leaf) {
             $extractedVersion = [string]([IO.File]::ReadAllText($extractedImeJson, [Text.Encoding]::UTF8) | ConvertFrom-Json).version
