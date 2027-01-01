@@ -39,6 +39,30 @@ function Test-PimeV2Launcher {
     return $false
 }
 
+function Get-PimeProcesses {
+    <#
+        .SYNOPSIS
+        取得與指定 PIMELauncher.exe 路徑相符的執行中行程（涵蓋 v2 監看與 /worker 子行程）。
+    #>
+    param([string]$LauncherPath)
+
+    if ([string]::IsNullOrWhiteSpace($LauncherPath)) { return @() }
+    $targetPath = [IO.Path]::GetFullPath($LauncherPath)
+    return @(Get-Process -Name "PIMELauncher" -ErrorAction Ignore | Where-Object {
+        try {
+            if (-not $_.Path) { return $true }
+            [string]::Equals(
+                [IO.Path]::GetFullPath($_.Path),
+                $targetPath,
+                [StringComparison]::OrdinalIgnoreCase
+            )
+        }
+        catch {
+            $true
+        }
+    })
+}
+
 function Restart-Pime {
     <#
         .SYNOPSIS
@@ -61,24 +85,9 @@ function Restart-Pime {
     }
 
     $isV2 = Test-PimeV2Launcher -LauncherPath $LauncherPath
-    $targetPath = [IO.Path]::GetFullPath($LauncherPath)
     # 依執行檔路徑比對，既可涵蓋 PIME v2 的監看行程與 /worker 子行程，
     # 也不會誤判測試用或不同目錄下的同名行程。
-    $getMatchingProcesses = {
-        @(Get-Process -Name "PIMELauncher" -ErrorAction Ignore | Where-Object {
-            try {
-                if (-not $_.Path) { return $true }
-                [string]::Equals(
-                    [IO.Path]::GetFullPath($_.Path),
-                    $targetPath,
-                    [StringComparison]::OrdinalIgnoreCase
-                )
-            }
-            catch {
-                $true
-            }
-        })
-    }
+    $getMatchingProcesses = { Get-PimeProcesses -LauncherPath $LauncherPath }
 
     if ($isV2) {
         if (Get-Command Write-FastBopomofoLog -ErrorAction Ignore) {
@@ -123,13 +132,35 @@ function Restart-Pime {
         catch {
             # 已經沒在跑也算數，繼續往下啟動。
         }
+        $existing = & $getMatchingProcesses
         $deadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $deadline -and (& $getMatchingProcesses).Count -gt 0) {
+        while ((Get-Date) -lt $deadline -and $existing.Count -gt 0) {
             Start-Sleep -Milliseconds 200
+            $existing = & $getMatchingProcesses
+        }
+        if ($existing.Count -gt 0) {
+            $ids = ($existing | ForEach-Object { $_.Id }) -join "、"
+            $msg = ("舊的 PIMELauncher 尚未在 5 秒內結束（PID $ids），" +
+                    "已取消重新啟動以避免覆寫衝突。請稍候再試，或重新開機。")
+            if (Get-Command Write-FastBopomofoLog -ErrorAction Ignore) {
+                Write-FastBopomofoLog -Component "restart-pime" -Level "WARN" -Message $msg
+            }
+            return @{
+                Success = $false
+                Message = $msg
+            }
         }
     }
 
-    if ($WhileStopped) { & $WhileStopped }
+    $whileStoppedErr = $null
+    if ($WhileStopped) {
+        try {
+            & $WhileStopped
+        }
+        catch {
+            $whileStoppedErr = $_
+        }
+    }
 
     if ($isV2) {
         # PIME v2 使用手動重置事件 Local\PIMELauncher2_QuitEvent_<使用者> 通知關閉，
@@ -161,6 +192,7 @@ function Restart-Pime {
         }
     }
     catch {
+        if ($null -ne $whileStoppedErr) { throw $whileStoppedErr }
         return @{
             Success = $false
             Message = "PIMELauncher 無法啟動：$($_.Exception.Message)。請重新開機——它登記在系統的自動啟動項，登入時會自己起來。"
@@ -173,6 +205,7 @@ function Restart-Pime {
     # 讓判斷失準。也不能一看到它還在就算過關 —— 程式啟動本來就要幾百毫秒，
     # 太早看一定是活的。實測崩潰的 PIMELauncher 在兩秒內就結束，所以等滿再看。
     Start-Sleep -Seconds 2
+    if ($null -ne $whileStoppedErr) { throw $whileStoppedErr }
     if ($null -ne $process) {
         $process.Refresh()
         if (-not $process.HasExited) {

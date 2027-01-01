@@ -75,6 +75,9 @@ jobs:
       - name: Test installer survives stale PIME state and logs failures
         shell: powershell
         run: .\tests\installer_resilience_smoke.ps1
+      - name: Test first-time keyboard selection and default input method
+        shell: powershell
+        run: .\tests\installer_chewing_and_default_ime_smoke.ps1
       - name: Test install.ps1 keeps the Apps list version in step
         shell: powershell
         run: ./tests/uninstall_entry_smoke.ps1
@@ -113,9 +116,15 @@ jobs:
       - name: Test control panel shell, modules and keymap parity
         shell: powershell
         run: .\tests\control_panel_smoke.ps1
+      - name: Test setting FastBopomofo as the current user's default
+        shell: powershell
+        run: .\tests\input_methods_smoke.ps1
       - name: Test the sync panel actually merges, not just that it clicks
         shell: powershell
         run: .\tests\sync_panel_smoke.ps1
+      - name: Test Microsoft IME dictionary import in the control panel
+        shell: powershell
+        run: .\tests\lexicon_import_smoke.ps1
       - name: Test the keymap panel refuses a layout that cannot type every sound
         shell: powershell
         run: .\tests\keymap_panel_smoke.ps1
@@ -147,6 +156,9 @@ jobs:
       - name: Build PIME overlay
         shell: powershell
         run: ./build_pime_overlay.ps1
+      - name: Test packaged Microsoft IME import with embedded Python
+        shell: powershell
+        run: '& $env:PIME_PYTHON tests/pime_import_smoke.py'
       - name: Test key behaviour end to end
         shell: powershell
         run: '& $env:PIME_PYTHON tests/pime_adapter_smoke.py'
@@ -301,12 +313,20 @@ jobs:
             ""
             "1. 下載後執行，允許系統管理員權限。"
             "2. Windows 若跳出 SmartScreen 警告，按「其他資訊 → 仍要執行」。"
-            "3. 安裝完成後，請以 ``Win+Space`` 手動選擇「極速注音」；不會自動設為預設輸入法，也不會隱藏或移除新酷音與其他輸入法。"
+            "3. 安裝時已預先勾選「將極速注音設為 Windows 預設輸入法」。若要保留原本的預設輸入法，請取消勾選。"
             ""
             "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
             "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
           ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
-          if ($ver -eq '1.2.0') {
+          if ($ver -eq '1.3.0') {
+            @(
+              ''
+              '## 本版更新'
+              '- 控制台「個人詞庫」可匯入微軟新注音文字詞庫。先預覽再匯入，保留既有同音詞，寫入前備份原詞庫。'
+              '- 安裝時預先勾選將極速注音設為預設，可取消；靜默更新不更改預設。安裝後也可從控制台「狀態」設定。'
+              '- 首次安裝 PIME 時，若能確認目前帳號與鍵盤清單，會取消本次新增的新酷音，保留微軟注音。'
+            ) | Add-Content -Path release-notes.md -Encoding utf8NoBOM
+          } elseif ($ver -eq '1.2.0') {
             @(
               ''
               '## 本版更新'

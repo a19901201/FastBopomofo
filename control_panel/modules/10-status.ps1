@@ -176,11 +176,12 @@
         $contentStack.AutoSize = $true
         $contentStack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
         $contentStack.ColumnCount = 1
-        $contentStack.RowCount = 3
+        $contentStack.RowCount = 4
         $contentStack.BackColor = $theme.ContentBg
         $contentStack.Margin = New-Object System.Windows.Forms.Padding(0)
         $contentStack.Padding = New-Object System.Windows.Forms.Padding(0)
         [void]$contentStack.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+        [void]$contentStack.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
         [void]$contentStack.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
         [void]$contentStack.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
         [void]$contentStack.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
@@ -384,6 +385,112 @@
         $note.Text = "偏好在輸入法啟動時讀取一次（避免在按鍵事件中讀檔卡住輸入執行緒），因此變更設定後需要重啟 PIME 才會生效。"
         $settingsCard.Controls.Add($note, 0, 5)
 
+        # ---- 2b. Windows 輸入法管理卡（立即生效，僅限目前使用者） ----
+        $imeCard = New-Object System.Windows.Forms.TableLayoutPanel
+        $imeCard.Dock = "Fill"
+        $imeCard.AutoSize = $true
+        $imeCard.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $imeCard.ColumnCount = 1
+        $imeCard.RowCount = 4
+        $imeCard.BackColor = $theme.CardBg
+        $imeCard.Padding = New-Object System.Windows.Forms.Padding(20, 14, 20, 14)
+        $imeCard.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 14)
+        [void]$imeCard.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+        for ($imeRowIdx = 0; $imeRowIdx -lt 4; $imeRowIdx++) {
+            [void]$imeCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+        }
+        & $applyCardBorder $imeCard
+
+        $imeHeader = New-Object System.Windows.Forms.TableLayoutPanel
+        $imeHeader.Dock = "Fill"
+        $imeHeader.AutoSize = $true
+        $imeHeader.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $imeHeader.ColumnCount = 2
+        $imeHeader.RowCount = 1
+        $imeHeader.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+        $imeHeader.Padding = New-Object System.Windows.Forms.Padding(0)
+        [void]$imeHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+        [void]$imeHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("AutoSize")))
+        [void]$imeHeader.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+
+        $imeTitle = New-Object System.Windows.Forms.Label
+        $imeTitle.Text = "Windows 輸入法"
+        $imeTitle.Font = $fonts.Section
+        $imeTitle.ForeColor = $theme.TextPrimary
+        $imeTitle.AutoSize = $true
+        $imeTitle.Margin = New-Object System.Windows.Forms.Padding(0)
+
+        $imeHeaderHint = New-Object System.Windows.Forms.Label
+        $imeHeaderHint.Text = "立即生效，僅限目前使用者（僅調整極速注音為預設）"
+        $imeHeaderHint.Font = $fonts.Caption
+        $imeHeaderHint.ForeColor = $theme.TextMuted
+        $imeHeaderHint.AutoSize = $true
+        $imeHeaderHint.Anchor = "Right"
+        $imeHeaderHint.Margin = New-Object System.Windows.Forms.Padding(12, 2, 0, 0)
+
+        $imeHeader.Controls.Add($imeTitle, 0, 0)
+        $imeHeader.Controls.Add($imeHeaderHint, 1, 0)
+        $imeCard.Controls.Add($imeHeader, 0, 0)
+
+        $imeSummaryRow = New-Object System.Windows.Forms.TableLayoutPanel
+        $imeSummaryRow.Dock = "Fill"
+        $imeSummaryRow.AutoSize = $true
+        $imeSummaryRow.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $imeSummaryRow.ColumnCount = 1
+        $imeSummaryRow.RowCount = 1
+        $imeSummaryRow.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
+        $imeSummaryRow.Padding = New-Object System.Windows.Forms.Padding(0)
+        [void]$imeSummaryRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+        [void]$imeSummaryRow.RowStyles.Add((New-Object System.Windows.Forms.RowStyle("AutoSize")))
+
+        $imeDefaultCell = New-Object System.Windows.Forms.FlowLayoutPanel
+        $imeDefaultCell.Dock = "Fill"
+        $imeDefaultCell.AutoSize = $true
+        $imeDefaultCell.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $imeDefaultCell.WrapContents = $true
+        $imeDefaultCell.Margin = New-Object System.Windows.Forms.Padding(0)
+        $imeDefaultCell.Padding = New-Object System.Windows.Forms.Padding(0)
+        $imeDefaultCaption = New-Object System.Windows.Forms.Label
+        $imeDefaultCaption.Text = "預設輸入法："
+        $imeDefaultCaption.Font = $fonts.Body
+        $imeDefaultCaption.ForeColor = $theme.TextSecondary
+        $imeDefaultCaption.AutoSize = $true
+        $imeDefaultCaption.Margin = New-Object System.Windows.Forms.Padding(0, 2, 2, 2)
+        $imeDefaultValue = New-Object System.Windows.Forms.Label
+        $imeDefaultValue.Text = "檢查中…"
+        $imeDefaultValue.Font = $fonts.BodyBold
+        $imeDefaultValue.ForeColor = $theme.TextPrimary
+        $imeDefaultValue.AutoSize = $true
+        $imeDefaultValue.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 2)
+        [void]$imeDefaultCell.Controls.Add($imeDefaultCaption)
+        [void]$imeDefaultCell.Controls.Add($imeDefaultValue)
+
+        $imeSummaryRow.Controls.Add($imeDefaultCell, 0, 0)
+        $imeCard.Controls.Add($imeSummaryRow, 0, 1)
+
+        $imeButtonsRow = New-Object System.Windows.Forms.FlowLayoutPanel
+        $imeButtonsRow.Dock = "Fill"
+        $imeButtonsRow.AutoSize = $true
+        $imeButtonsRow.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+        $imeButtonsRow.WrapContents = $true
+        $imeButtonsRow.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+        $imeButtonsRow.Padding = New-Object System.Windows.Forms.Padding(0)
+
+        $setDefaultImeButton = & $styleButton "設為預設" "primary" 112 7
+
+        [void]$imeButtonsRow.Controls.Add($setDefaultImeButton)
+        $imeCard.Controls.Add($imeButtonsRow, 0, 2)
+
+        $imeNote = New-Object System.Windows.Forms.Label
+        $imeNote.AutoSize = $true
+        $imeNote.Font = $fonts.Caption
+        $imeNote.ForeColor = $theme.TextMuted
+        $imeNote.BackColor = $theme.SubtleBg
+        $imeNote.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
+        $imeNote.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 2)
+        $imeNote.Text = "正在檢查目前使用者的 Windows 輸入法設定…"
+        $imeCard.Controls.Add($imeNote, 0, 3)
+
         # ---- 3. 診斷細節卡（次要資訊，預設收合，需要排錯時展開） ----
         $diagCard = New-Object System.Windows.Forms.TableLayoutPanel
         $diagCard.Dock = "Fill"
@@ -493,7 +600,8 @@
 
         $contentStack.Controls.Add($summaryCard, 0, 0)
         $contentStack.Controls.Add($settingsCard, 0, 1)
-        $contentStack.Controls.Add($diagCard, 0, 2)
+        $contentStack.Controls.Add($imeCard, 0, 2)
+        $contentStack.Controls.Add($diagCard, 0, 3)
 
         # ---- 底部固定操作列（統一按鈕高度、間距與動態列高，不裁切任何按鈕） ----
         $actionBar = New-Object System.Windows.Forms.Panel
@@ -615,6 +723,17 @@
                 if ($noteMax -lt 160) { $noteMax = 160 }
                 $note.MaximumSize = New-Object System.Drawing.Size($noteMax, 0)
 
+                # 3b. Windows 輸入法卡：標題提示與說明文字跟隨卡片內距換行，零截斷
+                $imeInnerW = $avail - $imeCard.Padding.Horizontal - $imeCard.Margin.Horizontal
+                if ($imeInnerW -lt 200) { $imeInnerW = 200 }
+                $imeTitleW = [System.Windows.Forms.TextRenderer]::MeasureText($imeTitle.Text, $imeTitle.Font).Width + $imeTitle.Margin.Horizontal
+                $imeHintAvail = $imeInnerW - $imeTitleW - $imeHeaderHint.Margin.Horizontal - 8
+                if ($imeHintAvail -lt 100) { $imeHintAvail = 100 }
+                $imeHeaderHint.MaximumSize = New-Object System.Drawing.Size($imeHintAvail, 0)
+                $imeNoteMax = $imeInnerW - $imeNote.Margin.Horizontal - 2
+                if ($imeNoteMax -lt 160) { $imeNoteMax = 160 }
+                $imeNote.MaximumSize = New-Object System.Drawing.Size($imeNoteMax, 0)
+
                 # 4. 診斷細節卡：確保展開按鈕永遠完整留在卡片內，資料表格隨字高保持可讀
                 $diagInnerW = $avail - $diagCard.Padding.Horizontal - $diagCard.Margin.Horizontal
                 if ($diagInnerW -lt 200) { $diagInnerW = 200 }
@@ -676,6 +795,7 @@
 
                 $summaryCard.PerformLayout()
                 $settingsCard.PerformLayout()
+                $imeCard.PerformLayout()
                 $diagCard.PerformLayout()
                 $contentStack.PerformLayout()
                 $panel.PerformLayout()
@@ -744,13 +864,17 @@
             param($state, $item, $detail)
             $index = $grid.Rows.Add($item, $state, $detail)
             $colour = switch ($state) {
-                "執行中" { $theme.StatusOk }
-                "存在"   { $theme.StatusOk }
-                "啟用"   { $theme.StatusOk }
-                "關閉"   { $theme.StatusWarn }
-                "未啟動" { $theme.StatusWarn }
-                "尚未建立" { $theme.StatusWarn }
-                default  { $theme.StatusError }
+                "執行中"     { $theme.StatusOk }
+                "存在"       { $theme.StatusOk }
+                "啟用"       { $theme.StatusOk }
+                "已設為預設" { $theme.StatusOk }
+                "關閉"       { $theme.StatusWarn }
+                "未啟動"     { $theme.StatusWarn }
+                "尚未建立"   { $theme.StatusWarn }
+                "預設未鎖定" { $theme.StatusWarn }
+                "其他輸入法" { $theme.StatusWarn }
+                "未載入"     { $theme.StatusWarn }
+                default      { $theme.StatusError }
             }
             $grid.Rows[$index].Cells["state"].Style.ForeColor = $colour
         }.GetNewClosure()
@@ -763,6 +887,128 @@
                 "warn"  { $theme.StatusWarn }
                 "error" { $theme.StatusError }
                 default { $theme.TextSecondary }
+            }
+        }.GetNewClosure()
+
+        $imeUiState = @{
+            LastMessage = ""
+            LastLevel   = ""
+            LastState   = $null
+        }
+
+        $imeService = if ($null -ne $Context.PSObject.Properties["InputMethods"] -and $null -ne $Context.InputMethods) {
+            $Context.InputMethods
+        } else { $null }
+
+        $notifyIme = {
+            param([string]$message, [string]$title, [string]$level)
+            if ($null -ne $imeService -and $null -ne $imeService.Notify) {
+                & $imeService.Notify $message $title $level
+                return
+            }
+            $icon = if ($level -eq "info") {
+                [System.Windows.Forms.MessageBoxIcon]::Information
+            }
+            else {
+                [System.Windows.Forms.MessageBoxIcon]::Warning
+            }
+            [System.Windows.Forms.MessageBox]::Show(
+                $message,
+                $title,
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                $icon
+            ) | Out-Null
+        }.GetNewClosure()
+
+        $setImeButtonAppearance = {
+            param([System.Windows.Forms.Button]$button, [string]$variant, [bool]$isEnabled)
+            $button.Enabled = $isEnabled
+            if (-not $isEnabled) {
+                $button.BackColor = $theme.SubtleBg
+                $button.ForeColor = $theme.TextMuted
+                $button.FlatAppearance.BorderColor = $theme.Border
+                $button.FlatAppearance.MouseOverBackColor = $theme.SubtleBg
+                $button.FlatAppearance.MouseDownBackColor = $theme.SubtleBg
+                $button.Cursor = [System.Windows.Forms.Cursors]::Default
+                return
+            }
+            $button.Cursor = [System.Windows.Forms.Cursors]::Hand
+            if ($variant -eq "primary") {
+                $button.Font = $fonts.BodyBold
+                $button.BackColor = $theme.Accent
+                $button.ForeColor = $theme.AccentText
+                $button.FlatAppearance.BorderColor = $theme.Accent
+                $button.FlatAppearance.MouseOverBackColor = $theme.AccentHover
+                $button.FlatAppearance.MouseDownBackColor = $theme.AccentDown
+            }
+            else {
+                $button.Font = $fonts.Body
+                $button.BackColor = $theme.ButtonBg
+                $button.ForeColor = $theme.TextPrimary
+                $button.FlatAppearance.BorderColor = $theme.ButtonBorder
+                $button.FlatAppearance.MouseOverBackColor = $theme.ButtonHover
+                $button.FlatAppearance.MouseDownBackColor = $theme.ButtonDown
+            }
+        }.GetNewClosure()
+
+        $updateImeCard = {
+            param($imState)
+            $imeUiState.LastState = $imState
+            if ($null -eq $imeService -or $null -eq $imState) {
+                $imeDefaultValue.Text = "未載入"
+                $imeDefaultValue.ForeColor = $theme.TextMuted
+                $setDefaultImeButton.Text = "設為預設"
+                & $setImeButtonAppearance $setDefaultImeButton "secondary" $false
+                $imeNote.Text = "此環境未載入 Windows 輸入法管理元件。"
+                $imeNote.ForeColor = $theme.TextMuted
+                return
+            }
+
+            $defaultLevel = if (-not $imState.ReadOk -or -not $imState.FastRegistered) {
+                "error"
+            }
+            elseif ($imState.IsFastDefault -and $imState.FastPresent) {
+                "ok"
+            }
+            else {
+                "warn"
+            }
+            $imeDefaultValue.Text = [string]$imState.DefaultSummary
+            $imeDefaultValue.ForeColor = switch ($defaultLevel) {
+                "ok"    { $theme.StatusOk }
+                "warn"  { $theme.StatusWarn }
+                default { $theme.StatusError }
+            }
+
+            $alreadyDefault = ($imState.ReadOk -and $imState.IsFastDefault -and $imState.FastPresent)
+            $canSetDefault = ($imState.ReadOk -and $imState.FastRegistered -and -not $alreadyDefault)
+            $setDefaultImeButton.Text = if ($alreadyDefault) { "已是預設" } else { "設為預設" }
+            & $setImeButtonAppearance $setDefaultImeButton $(if ($canSetDefault) { "primary" } else { "secondary" }) $canSetDefault
+
+            if (-not [string]::IsNullOrWhiteSpace($imeUiState.LastMessage)) {
+                $imeNote.Text = [string]$imeUiState.LastMessage
+                $imeNote.ForeColor = switch ($imeUiState.LastLevel) {
+                    "ok"    { $theme.StatusOk }
+                    "warn"  { $theme.StatusWarn }
+                    "error" { $theme.StatusError }
+                    default { $theme.TextSecondary }
+                }
+            }
+            elseif (-not $imState.ReadOk) {
+                $imeNote.Text = "無法讀取目前的 Windows 輸入法設定：$($imState.Error)"
+                $imeNote.ForeColor = $theme.StatusError
+            }
+            elseif (-not $imState.FastRegistered) {
+                $imeNote.Text = "系統尚未註冊極速注音輸入法，請先重新執行安裝程式。"
+                $imeNote.ForeColor = $theme.StatusError
+            }
+            elseif ($alreadyDefault) {
+                $imeNote.Text = "極速注音目前已設為 Windows 預設輸入法，其他語言與鍵盤均未更動。"
+                $imeNote.ForeColor = $theme.TextSecondary
+            }
+            else {
+                $imeNote.Text = "按下「設為預設」會僅將極速注音設為目前使用者的預設輸入法，並回讀驗證其他語言、順序與鍵盤未被更動。"
+                $imeNote.ForeColor = $theme.TextMuted
             }
         }.GetNewClosure()
 
@@ -891,6 +1137,40 @@
             & $addRow $(if (Test-Path -LiteralPath $Context.StateRoot) { "存在" } else { "尚未建立" }) `
                 "個人資料夾" $Context.StateRoot
 
+            $imState = if ($null -ne $imeService -and $null -ne $imeService.GetState) {
+                try {
+                    & $imeService.GetState -Ops $imeService.Ops
+                }
+                catch {
+                    [pscustomobject]@{
+                        ReadOk              = $false
+                        Error               = $_.Exception.Message
+                        FastRegistered      = $false
+                        FastPresent         = $false
+                        IsFastDefault       = $false
+                        EffectiveDefaultTip = ""
+                        DefaultSummary      = "無法讀取"
+                    }
+                }
+            } else { $null }
+            & $updateImeCard $imState
+
+            if ($null -ne $imState) {
+                $defaultDetail = if (-not $imState.ReadOk) {
+                    [string]$imState.Error
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($imState.EffectiveDefaultTip)) {
+                    [string]$imState.EffectiveDefaultTip
+                }
+                else {
+                    "尚未設定預設輸入法覆寫"
+                }
+                & $addRow ([string]$imState.DefaultSummary) "Windows 預設輸入法" $defaultDetail
+            }
+            else {
+                & $addRow "未載入" "Windows 預設輸入法" "此環境未載入輸入法管理元件"
+            }
+
             if ($statusLayoutState.Sync) {
                 & $statusLayoutState.Sync
             }
@@ -946,7 +1226,32 @@
             }
         }.GetNewClosure())
 
-        $refreshButton.Add_Click($refresh)
+        $refreshButton.Add_Click(({
+            $imeUiState.LastMessage = ""
+            $imeUiState.LastLevel = ""
+            & $refresh
+        }).GetNewClosure())
+
+        $setDefaultImeButton.Add_Click(({
+            if ($null -eq $imeService -or $null -eq $imeService.SetDefault) {
+                & $notifyIme "此環境未載入 Windows 輸入法管理元件。" "設為預設" "warning"
+                return
+            }
+            try {
+                $imResult = & $imeService.SetDefault -Ops $imeService.Ops
+                $imeUiState.LastMessage = [string]$imResult.Message
+                $imeUiState.LastLevel = if ($imResult.Success) { "ok" } else { "warn" }
+                & $refresh
+                & $notifyIme ([string]$imResult.Message) "設為預設" $(if ($imResult.Success) { "info" } else { "warning" })
+            }
+            catch {
+                $errMsg = "設定預設輸入法失敗：$($_.Exception.Message)"
+                $imeUiState.LastMessage = $errMsg
+                $imeUiState.LastLevel = "error"
+                & $refresh
+                & $notifyIme $errMsg "設為預設失敗" "warning"
+            }
+        }).GetNewClosure())
 
         $healthButton.Add_Click({
             $checker = if ($Context.ModuleRoot) {

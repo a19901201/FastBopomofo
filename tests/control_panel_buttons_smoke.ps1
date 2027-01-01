@@ -19,6 +19,7 @@ $moduleDirectory = Join-Path $panelRoot "modules"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $panelRoot "restart_pime.ps1")
+. (Join-Path $panelRoot "input_methods.ps1")
 
 $failures = New-Object System.Collections.Generic.List[string]
 
@@ -70,6 +71,82 @@ $watchdog.Add_Tick({
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("panel-buttons-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
 try {
+    $imeConsts = Get-FastBopomofoInputMethodConstants
+    $otherTipA = "0404:{11111111-1111-1111-1111-111111111111}{22222222-2222-2222-2222-222222222222}"
+    $otherTipB = "0404:{33333333-3333-3333-3333-333333333333}{44444444-4444-4444-4444-444444444444}"
+    $mockImeState = @{
+        Languages        = (New-Object "System.Collections.Generic.List[object]")
+        DefaultOverride  = $otherTipA
+        FastRegistered   = $true
+        SetListCalls     = 0
+        SetOverrideCalls = 0
+        Notices          = (New-Object "System.Collections.Generic.List[string]")
+        RealCmdletCalls  = (New-Object "System.Collections.Generic.List[string]")
+    }
+    $mockZhTips = New-Object "System.Collections.Generic.List[string]"
+    $mockZhTips.Add($imeConsts.FastTip)
+    $mockZhTips.Add($otherTipA)
+    $mockZhTips.Add($otherTipB)
+    $mockEnTips = New-Object "System.Collections.Generic.List[string]"
+    $mockEnTips.Add("0409:00000409")
+    $mockImeState.Languages.Add([pscustomobject]@{ LanguageTag = "zh-Hant-TW"; InputMethodTips = $mockZhTips })
+    $mockImeState.Languages.Add([pscustomobject]@{ LanguageTag = "en-US"; InputMethodTips = $mockEnTips })
+
+    $cloneMockImeLanguages = {
+        param($sourceList)
+        $copyList = New-Object "System.Collections.Generic.List[object]"
+        if ($null -eq $sourceList) { return ,$copyList }
+        foreach ($entry in $sourceList) {
+            $tipsCopy = New-Object "System.Collections.Generic.List[string]"
+            if ($null -ne $entry.InputMethodTips) {
+                foreach ($tipVal in $entry.InputMethodTips) {
+                    $tipsCopy.Add([string]$tipVal)
+                }
+            }
+            $copyList.Add([pscustomobject]@{
+                LanguageTag     = [string]$entry.LanguageTag
+                InputMethodTips = $tipsCopy
+            })
+        }
+        return ,$copyList
+    }
+
+    $mockImeOps = New-FastBopomofoInputMethodOps `
+        -GetLanguageList ({
+            $copied = & $cloneMockImeLanguages $mockImeState.Languages
+            return ,$copied
+        }.GetNewClosure()) `
+        -SetLanguageList ({
+            param($LanguageList)
+            $mockImeState.SetListCalls++
+            $mockImeState.Languages = & $cloneMockImeLanguages $LanguageList
+        }.GetNewClosure()) `
+        -GetDefaultOverride ({
+            if ([string]::IsNullOrEmpty($mockImeState.DefaultOverride)) { return $null }
+            return [pscustomobject]@{ InputMethodTip = $mockImeState.DefaultOverride }
+        }.GetNewClosure()) `
+        -SetDefaultOverride ({
+            param([string]$InputTip)
+            $mockImeState.SetOverrideCalls++
+            $mockImeState.DefaultOverride = $InputTip
+        }.GetNewClosure()) `
+        -NewLanguageEntry ({
+            param([string]$LanguageTag)
+            $newTips = New-Object "System.Collections.Generic.List[string]"
+            $newTips.Add($otherTipA)
+            return [pscustomobject]@{ LanguageTag = $LanguageTag; InputMethodTips = $newTips }
+        }.GetNewClosure()) `
+        -TestTipRegistered ({
+            param([string]$Tip)
+            if (Test-FastBopomofoTipEquals -Left $Tip -Right $imeConsts.FastTip) { return [bool]$mockImeState.FastRegistered }
+            return $false
+        }.GetNewClosure())
+
+    $mockImeNotify = {
+        param([string]$Message, [string]$Title, [string]$Level)
+        $mockImeState.Notices.Add("$Title|$Level|$Message")
+    }.GetNewClosure()
+
     $context = [pscustomobject]@{
         StateRoot    = $sandbox
         BackupRoot   = Join-Path $sandbox "backups"
@@ -85,8 +162,40 @@ try {
         PinsPath     = Join-Path $sandbox "pins.json"
         RestartPime  = ${function:Restart-Pime}
         CheckUpdate  = $null
+        InputMethods = @{
+            Ops        = $mockImeOps
+            GetState   = ${function:Get-FastBopomofoInputMethodState}
+            SetDefault = ${function:Set-FastBopomofoAsDefaultInputMethod}
+            Notify     = $mockImeNotify
+        }
         UiFont       = New-Object System.Drawing.Font("Microsoft JhengHei UI", 9)
         MonoFont     = New-Object System.Drawing.Font("Consolas", 9)
+    }
+
+    # 攔截真實 Windows 輸入法 Cmdlet：全按鈕測試期間絕不允許讀寫真實使用者清單。
+    $script:blockedImeCmdletCalls = $mockImeState.RealCmdletCalls
+    function global:Get-WinUserLanguageList {
+        $script:blockedImeCmdletCalls.Add("Get-WinUserLanguageList")
+        throw "測試隔離違規：不應呼叫真實 Get-WinUserLanguageList"
+    }
+    function global:Set-WinUserLanguageList {
+        param($LanguageList, [switch]$Force)
+        $script:blockedImeCmdletCalls.Add("Set-WinUserLanguageList")
+        throw "測試隔離違規：不應呼叫真實 Set-WinUserLanguageList"
+    }
+    function global:Get-WinDefaultInputMethodOverride {
+        $script:blockedImeCmdletCalls.Add("Get-WinDefaultInputMethodOverride")
+        throw "測試隔離違規：不應呼叫真實 Get-WinDefaultInputMethodOverride"
+    }
+    function global:Set-WinDefaultInputMethodOverride {
+        param([string]$InputTip)
+        $script:blockedImeCmdletCalls.Add("Set-WinDefaultInputMethodOverride")
+        throw "測試隔離違規：不應呼叫真實 Set-WinDefaultInputMethodOverride"
+    }
+    function global:New-WinUserLanguageList {
+        param([string]$LanguageTag)
+        $script:blockedImeCmdletCalls.Add("New-WinUserLanguageList")
+        throw "測試隔離違規：不應呼叫真實 New-WinUserLanguageList"
     }
 
     function Get-Buttons {
@@ -180,6 +289,8 @@ try {
     }
 
     $clicked = 0
+    $importButtonSeen = 0
+    $imeSetDefaultSeen = 0
     foreach ($file in Get-ChildItem -LiteralPath $moduleDirectory -Filter *.ps1 -File | Sort-Object Name) {
         $definition = & $file.FullName
         if ($definition -is [array]) { $definition = $definition[-1] }
@@ -222,6 +333,24 @@ try {
                         }
                     }
                 }
+                if ($button.Text -eq "匯入微軟詞庫") {
+                    $importButtonSeen++
+                    if ($null -ne $script:dialogSeen) {
+                        $failures.Add("$label -> 煙霧測試不應開啟對話框，但看到「$script:dialogSeen」")
+                    }
+                    if ((Get-TextSnapshot $control) -notmatch "找不到 PIME 的 Python") {
+                        $failures.Add("$label -> 缺少 Python/工具時未顯示錯誤訊息")
+                    }
+                }
+                if ($button.Text -eq "設為預設" -or $button.Text -eq "已是預設") {
+                    $imeSetDefaultSeen++
+                    if ($null -ne $script:dialogSeen) {
+                        $failures.Add("$label -> 輸入法煙霧測試不應開啟對話框，但看到「$script:dialogSeen」")
+                    }
+                }
+                if ($button.Text -match "微軟注音|新注音") {
+                    $failures.Add("$label -> 控制台不應提供微軟注音控制按鈕")
+                }
                 if ($Error.Count -gt $before) {
                     $failures.Add("$label -> $($Error[0].Exception.Message)")
                 }
@@ -256,6 +385,26 @@ try {
 
     if ($clicked -lt 8) {
         $failures.Add("只按到 $clicked 個按鈕，控制項走訪可能沒有深入分頁")
+    }
+    if ($importButtonSeen -lt 1) {
+        $failures.Add("沒有找到「匯入微軟詞庫」按鈕")
+    }
+    if ($imeSetDefaultSeen -lt 1) {
+        $failures.Add("狀態分頁缺少「設為預設」按鈕")
+    }
+    if ($mockImeState.DefaultOverride -ne $imeConsts.FastTip) {
+        $failures.Add("按下「設為預設」後，mock 預設輸入法覆寫未更新為極速注音：$($mockImeState.DefaultOverride)")
+    }
+    $zhAfterMock = $mockImeState.Languages | Where-Object { $_.LanguageTag -eq "zh-Hant-TW" } | Select-Object -First 1
+    $enAfterMock = $mockImeState.Languages | Where-Object { $_.LanguageTag -eq "en-US" } | Select-Object -First 1
+    if (-not $zhAfterMock -or (($zhAfterMock.InputMethodTips -join "|") -ne "$($imeConsts.FastTip)|$otherTipA|$otherTipB")) {
+        $failures.Add("設為預設後 mock 應保留所有既有中文鍵盤與順序")
+    }
+    if (-not $enAfterMock -or (($enAfterMock.InputMethodTips -join "|") -ne "0409:00000409")) {
+        $failures.Add("設為預設後 mock 應保留其他語言與鍵盤")
+    }
+    if ($mockImeState.RealCmdletCalls.Count -gt 0) {
+        $failures.Add("偵測到未隔離的真實輸入法 Cmdlet 呼叫：$($mockImeState.RealCmdletCalls -join ', ')")
     }
 
     $findAllControls = $null
@@ -457,6 +606,16 @@ try {
     }
 }
 finally {
+    foreach ($cmdName in @(
+        "Get-WinUserLanguageList",
+        "Set-WinUserLanguageList",
+        "Get-WinDefaultInputMethodOverride",
+        "Set-WinDefaultInputMethodOverride",
+        "New-WinUserLanguageList"
+    )) {
+        Remove-Item -LiteralPath "function:global:$cmdName" -ErrorAction SilentlyContinue
+    }
+    Remove-Variable -Name "blockedImeCmdletCalls" -Scope Script -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -475,7 +634,8 @@ foreach ($file in @(Get-ChildItem -LiteralPath $moduleDirectory -Filter *.ps1 -F
                   @(Get-Item (Join-Path $panelRoot "launch_fast_bopomofo.ps1")) +
                   @(Get-Item (Join-Path $panelRoot "restart_pime.ps1")) +
                   @(Get-Item (Join-Path $panelRoot "logging.ps1")) +
-                  @(Get-Item (Join-Path $panelRoot "update_check.ps1"))) {
+                  @(Get-Item (Join-Path $panelRoot "update_check.ps1")) +
+                  @(Get-Item (Join-Path $panelRoot "input_methods.ps1"))) {
     $text = [IO.File]::ReadAllText($file.FullName)
     foreach ($name in $reserved) {
         if ($text -match ('\$' + $name + '\s*=')) {

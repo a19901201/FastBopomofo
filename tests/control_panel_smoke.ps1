@@ -415,7 +415,8 @@ try {
             $actionBar = $statusPage.Controls[1]
             $contentStack = $scrollHost.Controls[0]
             $summaryCard = $contentStack.Controls[0]
-            $diagCard = $contentStack.Controls[2]
+            $imeCard = $contentStack.Controls[2]
+            $diagCard = $contentStack.Controls[3]
             $diagHeader = $diagCard.Controls[0]
             $diagBody = $diagCard.Controls[1]
             $diagBtn = $diagHeader.Controls[2]
@@ -485,6 +486,14 @@ try {
                 foreach ($b in $buttons.Controls) {
                     Assert-True ($b.Right -le ($buttons.ClientSize.Width + 1) -and $b.Bottom -le ($buttons.ClientSize.Height + 1) -and ($buttons.Top + $b.Bottom) -le ($actionBar.ClientSize.Height + 1)) `
                         "[$Tag] 底部按鈕「$($b.Text)」被裁切"
+                }
+                $imeBtnsRow = $imeCard.Controls[2]
+                Assert-True ($imeBtnsRow.Controls.Count -eq 1) "[$Tag] 輸入法卡片應僅保留「設為預設」單一按鈕，實際 $($imeBtnsRow.Controls.Count) 顆"
+                foreach ($ib in $imeBtnsRow.Controls) {
+                    Assert-True ($ib.Right -le ($imeBtnsRow.ClientSize.Width + 1) -and $ib.Bottom -le ($imeBtnsRow.ClientSize.Height + 1)) `
+                        "[$Tag] 輸入法按鈕「$($ib.Text)」被裁切"
+                    Assert-True ($ib.Text -notmatch "微軟注音|新注音|移除|裝回") `
+                        "[$Tag] 輸入法卡片不應保留「$($ib.Text)」按鈕"
                 }
             }
 
@@ -651,7 +660,7 @@ if ($iconHelperCode.Count -eq $iconHelperNames.Count) {
         $env:APPDATA = $iconSandbox
         $env:LOCALAPPDATA = $iconSandbox
 
-        foreach ($dep in @("logging.ps1", "update_check.ps1", "restart_pime.ps1")) {
+        foreach ($dep in @("logging.ps1", "update_check.ps1", "restart_pime.ps1", "input_methods.ps1")) {
             Copy-Item -LiteralPath (Join-Path $panelRoot $dep) -Destination (Join-Path $sandboxPanel $dep) -Force
         }
 

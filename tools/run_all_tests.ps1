@@ -93,6 +93,9 @@ elseif (-not (Test-Path -LiteralPath $pythonPath)) {
     $failures.Add("PIME 的 32 位元 Python 不存在，本機沒有測到按鍵行為")
 }
 else {
+    Invoke-Step "pime_import_smoke.py" {
+        & $pythonPath (Join-Path $projectRoot "tests/pime_import_smoke.py")
+    } | Out-Null
     Invoke-Step "pime_adapter_smoke.py" {
         & $pythonPath (Join-Path $projectRoot "tests\pime_adapter_smoke.py")
     } | Out-Null
