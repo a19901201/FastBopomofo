@@ -37,10 +37,7 @@
 
 namespace FastBopomofo {
 
-// Fill order for a page of candidates. The product contract is vertical-first:
-// the left column holds 1-5 from top to bottom and the right column 6-0.
-// Stock PIME fills row-major instead, which is the regression this exists to
-// correct, so this function must never fall back to a row-major layout.
+// Match PIME's row-major order on both compact and expanded pages.
 void candidateGrid(int itemCount, int maxColumns, int& rows, int& columns);
 
 class CandidateRenderer {

@@ -1,4 +1,4 @@
-"""Dedicated smoke tests for native row-major candidate layout & 4-way navigation.
+"""Dedicated smoke tests for unified row-major candidate layout & navigation.
 
 Run with PIME's bundled 32-bit Python (not named ``test_*.py`` because it
 loads the 32-bit libchewing DLL through ``fast_bopomofo_ime``).
@@ -26,6 +26,7 @@ else:
 from fast_bopomofo import fast_bopomofo_ime as _ime_module
 from fast_bopomofo.fast_bopomofo_ime import (
     BufferedSyllable,
+    CANDIDATES_PER_ROW,
     FastBopomofoTextService,
     NATIVE_CANDIDATE_SELECTION_LABELS,
 )
@@ -36,8 +37,11 @@ VK_UP = 0x26
 VK_RIGHT = 0x27
 VK_DOWN = 0x28
 VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
 VK_PRIOR = 0x21
 VK_NEXT = 0x22
+VK_SPACE = 0x20
+VK_NUMPAD0 = 0x60
 
 
 class DummyClient:
@@ -66,7 +70,12 @@ class RecordingMirror:
         pass
 
 
-def send_key(service: FastBopomofoTextService, key_code: int, seq: int, char_code: int = 0):
+def send_key(
+    service: FastBopomofoTextService,
+    key_code: int,
+    seq: int,
+    char_code: int = 0,
+):
     msg = {
         "keyCode": key_code,
         "charCode": char_code,
@@ -80,6 +89,11 @@ def send_key(service: FastBopomofoTextService, key_code: int, seq: int, char_cod
     if not filtered.get("return"):
         return filtered
     return service.handleRequest({**msg, "method": "onKeyDown"})
+
+
+def send_char(service: FastBopomofoTextService, ch: str, seq: int):
+    key_code = ord(ch.upper()) if ch.isalpha() else ord(ch)
+    return send_key(service, key_code, seq, char_code=ord(ch))
 
 
 SAMPLE_CANDIDATES = list("甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥天地玄黃宇宙洪荒")
@@ -103,200 +117,269 @@ def make_service_with_candidates(
 
 def check_native_layout_math() -> None:
     layout = FastBopomofoTextService._native_candidate_layout
-    assert layout([], 0) == ([], "", 0, 2)
+    assert CANDIDATES_PER_ROW == 5
+    assert NATIVE_CANDIDATE_SELECTION_LABELS == "1234567890"
+    assert layout([], 0) == ([], "", 0, 5)
 
-    # 1..5 candidates: single vertical column, no padding cells.
-    for count in range(1, 6):
+    # All page sizes (short <5, 6-9, full 10, expanded 11-25) use candPerRow=5,
+    # row-major order, zero padding, and labels capped at 1-9, 0.
+    for count in range(1, 26):
         logical = [f"c{i}" for i in range(count)]
+        expected_labels = "1234567890"[: min(count, 10)]
         for cursor in range(count):
             wire, keys, wire_cursor, per_row = layout(logical, cursor)
-            assert per_row == 1, (count, per_row)
+            assert per_row == 5, (count, per_row)
             assert wire == logical, (count, wire)
-            assert keys == "1234567890"[:count], (count, keys)
+            assert keys == expected_labels, (count, keys)
             assert wire_cursor == cursor, (count, cursor, wire_cursor)
             assert wire[wire_cursor] == logical[cursor]
 
-    # 6..10 candidates: row-major 2-column projection keeping 1-5 left, 6-0 right.
-    expected_keys = {
-        6: "162 3 4 5",
-        7: "16273 4 5",
-        8: "1627384 5",
-        9: "162738495",
-        10: "1627384950",
-    }
-    for count in range(6, 11):
-        logical = [f"c{i}" for i in range(count)]
-        for cursor in range(count):
-            wire, keys, wire_cursor, per_row = layout(logical, cursor)
-            assert per_row == 2, (count, per_row)
-            assert keys == expected_keys[count], (count, keys)
-            assert len(wire) == len(keys) <= 10, (count, wire, keys)
-            assert wire[wire_cursor] == logical[cursor], (count, cursor, wire, wire_cursor)
-            assert keys[wire_cursor] == "1234567890"[cursor]
-            # Verify column alignment row by row.
-            for row in range(5):
-                assert wire[row * 2] == logical[row]
-                assert keys[row * 2] == "12345"[row]
-                if row + 5 < count:
-                    assert wire[row * 2 + 1] == logical[row + 5]
-                    assert keys[row * 2 + 1] == "67890"[row]
-                elif row < 4:
-                    assert wire[row * 2 + 1] == ""
-                    assert keys[row * 2 + 1] == " "
-
     # Out-of-bounds cursors clamp safely.
-    wire, keys, wire_cursor, _ = layout([f"c{i}" for i in range(7)], 99)
-    assert wire_cursor == 3
+    wire, keys, wire_cursor, per_row = layout([f"c{i}" for i in range(7)], 99)
+    assert per_row == 5
+    assert wire_cursor == 6
     assert wire[wire_cursor] == "c6"
     assert keys[wire_cursor] == "7"
 
 
-def check_full_and_short_page_navigation() -> None:
-    # 27 items -> page 0 (10), page 1 (10), page 2 (7 short two-column page).
+def check_compact_expand_and_reopen() -> None:
+    # 27 items -> compact page 0 (10 = 2x5); Right once expands to 5x5 (25),
+    # page 1 has the remaining 2 items (still candPerRow=5, labels "12").
     items = SAMPLE_CANDIDATES[:27]
     service, mirror = make_service_with_candidates(27)
     seq = 1
     reply = send_key(service, VK_DOWN, seq)
     seq += 1
     assert reply["showCandidates"] is True
-    assert reply["setSelKeys"] == NATIVE_CANDIDATE_SELECTION_LABELS
-    assert reply["customizeUI"]["candPerRow"] == 2
-    assert reply["candidateList"] == [
-        items[0], items[5],
-        items[1], items[6],
-        items[2], items[7],
-        items[3], items[8],
-        items[4], items[9],
-    ]
+    assert service.candidate_expanded is False
+    assert reply["setSelKeys"] == "1234567890"
+    assert reply["customizeUI"]["candPerRow"] == 5
+    assert reply["candidateList"] == items[:10]
     assert reply["candidateCursor"] == 0
     assert service.compositionString == items[0]
-    # Helper receives vertical-first logical list & cursor.
     last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
     assert last_show == (items[:10], 0)
 
-    # Walk down row 0 -> row 3 left column (logical 3, wire 6).
-    for expected_logical, expected_wire in [(1, 2), (2, 4), (3, 6)]:
-        reply = send_key(service, VK_DOWN, seq)
-        seq += 1
-        assert service.candidateCursor == expected_logical
-        assert reply["candidateCursor"] == expected_wire
-        assert service.compositionString == items[expected_logical]
-
-    # Right keeps row 3: logical 3 -> 8, wire 6 -> 7.
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidateCursor == 8
-    assert reply["candidateCursor"] == 7
-    assert service.compositionString == items[8]
-
-    # Right crosses to page 1 keeping row 3: logical 8 -> 3 (items[13]), wire 6.
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidate_page == 1
-    assert service.candidateCursor == 3
-    assert reply["candidateCursor"] == 6
-    assert service.compositionString == items[13]
-
-    # Right to right column (logical 8, items[18]), then Right to short page 2 (7 items).
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidateCursor == 8
-    assert reply["candidateCursor"] == 7
-
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidate_page == 2
-    assert service.candidateCursor == 3  # row 3 left column (items[23])
-    assert reply["setSelKeys"] == "16273 4 5"
-    assert reply["customizeUI"]["candPerRow"] == 2
-    assert reply["candidateList"] == [
-        items[20], items[25],
-        items[21], items[26],
-        items[22], "",
-        items[23], "",
-        items[24],
-    ]
-    assert reply["candidateCursor"] == 6
-    assert service.compositionString == items[23]
-    # Helper still receives the unpadded 7-item logical page.
-    last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
-    assert last_show == (items[20:27], 3)
-
-    # Right from row 3 on short last page has no right neighbor and no next page.
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidate_page == 2
-    assert service.candidateCursor == 3
-    assert reply["candidateCursor"] == 6
-
-    # Left from row 3 returns to page 1 row 3 right column (items[18]).
-    reply = send_key(service, VK_LEFT, seq)
-    seq += 1
-    assert service.candidate_page == 1
-    assert service.candidateCursor == 8
-    assert reply["setSelKeys"] == "1627384950"
-    assert reply["candidateCursor"] == 7
-    assert service.compositionString == items[18]
-
-    # Up moves strictly up the column; PageDown/PageUp move across pages.
-    reply = send_key(service, VK_UP, seq)
-    seq += 1
-    assert service.candidateCursor == 7
-    assert reply["candidateCursor"] == 5
-
-    # Navigate to short page 2, move to row 1 right column (key 7 -> items[26]), press Enter.
-    send_key(service, VK_NEXT, seq)
-    seq += 1
-    reply = send_key(service, VK_RIGHT, seq)
-    seq += 1
-    assert service.candidateCursor == 5  # items[25]
-    assert reply["candidateCursor"] == 1
+    # Down moves row 0 col 0 -> row 1 col 0 (index 5).
     reply = send_key(service, VK_DOWN, seq)
     seq += 1
-    assert service.candidateCursor == 6  # items[26]
-    assert reply["candidateCursor"] == 3
+    assert service.candidateCursor == 5
+    assert reply["candidateCursor"] == 5
+    assert service.compositionString == items[5]
+
+    # Right once expands to 5x5 (25 items) without jumping off item 5.
+    reply = send_key(service, VK_RIGHT, seq)
+    seq += 1
+    assert service.candidate_expanded is True
+    assert service.candidate_page == 0
+    assert service.candidateCursor == 5
+    assert reply["candidateList"] == items[:25]
+    assert reply["setSelKeys"] == "1234567890"
+    assert reply["customizeUI"]["candPerRow"] == 5
+    assert reply["candidateCursor"] == 5
+    assert service.compositionString == items[5]
+    last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
+    assert last_show == (items[:25], 5)
+
+    # Expanded row-major nav matches helper click synthesis:
+    # From 5 -> Up to 0, Right x2 to 2, Down x2 to 12.
+    for key, expected in (
+        (VK_UP, 0),
+        (VK_RIGHT, 1),
+        (VK_RIGHT, 2),
+        (VK_DOWN, 7),
+        (VK_DOWN, 12),
+    ):
+        reply = send_key(service, key, seq)
+        seq += 1
+        assert service.candidateCursor == expected
+        assert reply["candidateCursor"] == expected
+        assert service.compositionString == items[expected]
+
+    # PageDown jumps to expanded page 1 (items[25:27]), candPerRow=5, labels "12".
+    reply = send_key(service, VK_NEXT, seq)
+    seq += 1
+    assert service.candidate_page == 1
+    assert service.candidateCursor == 0
+    assert reply["candidateList"] == items[25:27]
+    assert reply["setSelKeys"] == "12"
+    assert reply["customizeUI"]["candPerRow"] == 5
+    assert reply["candidateCursor"] == 0
+    assert service.compositionString == items[25]
+    last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
+    assert last_show == (items[25:27], 0)
+
+    # Left/Right on short page 1 stay row-major; Down/Up return across pages.
+    reply = send_key(service, VK_RIGHT, seq)
+    seq += 1
+    assert service.candidateCursor == 1
     assert service.compositionString == items[26]
+    reply = send_key(service, VK_UP, seq)
+    seq += 1
+    assert service.candidate_page == 0
+    assert service.candidateCursor == 21  # last row (row 4), col 1
+    assert reply["candidateList"] == items[:25]
+    assert reply["setSelKeys"] == "1234567890"
+    assert reply["customizeUI"]["candPerRow"] == 5
+    assert service.compositionString == items[21]
+
+    # Escape closes and reopening resets to compact 2x5 (10 items).
+    reply = send_key(service, VK_ESCAPE, seq)
+    seq += 1
+    assert reply["showCandidates"] is False
+    assert service.candidate_expanded is False
+    reply = send_key(service, VK_DOWN, seq)
+    seq += 1
+    assert service.candidate_expanded is False
+    assert service.candidate_page == 0
+    assert reply["candidateList"] == items[:10]
+    assert reply["customizeUI"]["candPerRow"] == 5
+
+    # Expanding from compact page 1 keeps the highlighted candidate on screen.
+    send_key(service, VK_NEXT, seq)
+    seq += 1
+    send_key(service, VK_RIGHT, seq)  # compact page 1 cursor 0 (items[10]) -> expand
+    seq += 1
+    assert service.candidate_expanded is True
+    assert service.candidate_page == 0
+    assert service.candidateCursor == 10
+    assert service.compositionString == items[10]
+
+    # Enter picks expanded item 12 after moving right x2 (no digit shortcut past 9).
+    send_key(service, VK_RIGHT, seq)
+    seq += 1
+    send_key(service, VK_RIGHT, seq)
+    seq += 1
+    assert service.candidateCursor == 12
     reply = send_key(service, VK_RETURN, seq)
     assert reply["showCandidates"] is False
-    assert service.compositionString == items[26]
+    assert service.candidate_expanded is False
+    assert service.compositionString == items[12]
 
 
-def check_short_page_clamping_and_single_column() -> None:
-    # 12 items -> page 0 (10), page 1 (2 items, single column).
-    items = SAMPLE_CANDIDATES[:12]
-    service, mirror = make_service_with_candidates(12)
+def check_short_compact_and_numpad() -> None:
+    # 7 items -> stays compact (cannot expand), row-major with candPerRow=5.
+    items = SAMPLE_CANDIDATES[:7]
+    service, mirror = make_service_with_candidates(7)
+    seq = 1
+    reply = send_key(service, VK_DOWN, seq)
+    seq += 1
+    assert reply["candidateList"] == items
+    assert reply["setSelKeys"] == "1234567"
+    assert reply["customizeUI"]["candPerRow"] == 5
+    last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
+    assert last_show == (items, 0)
+
+    # Right moves within row 0 without expanding.
+    reply = send_key(service, VK_RIGHT, seq)
+    seq += 1
+    assert service.candidate_expanded is False
+    assert service.candidateCursor == 1
+    assert reply["candidateCursor"] == 1
+
+    # Numpad 7 selects index 6 (items[6]) while menu is open.
+    reply = send_key(service, VK_NUMPAD0 + 7, seq, char_code=ord("7"))
+    seq += 1
+    assert reply["showCandidates"] is False
+    assert service.compositionString == items[6]
+
+    # Numpad 0 selects index 9 on a 10-item compact page.
+    items10 = SAMPLE_CANDIDATES[:10]
+    service10, _ = make_service_with_candidates(10)
+    send_key(service10, VK_DOWN, seq)
+    seq += 1
+    reply = send_key(service10, VK_NUMPAD0, seq, char_code=ord("0"))
+    seq += 1
+    assert reply["showCandidates"] is False
+    assert service10.compositionString == items10[9]
+
+    # Numpad 1-0 with menu closed still commits numeric text directly.
+    closed_service = FastBopomofoTextService(DummyClient())
+    closed_service.handleRequest(
+        {"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False}
+    )
+    reply = send_key(closed_service, VK_NUMPAD0 + 5, seq, char_code=ord("5"))
+    assert reply["commitString"] == "5"
+
+
+def check_partial_row_helper_click_path() -> None:
+    # Simulate main.cpp selectCandidateByClick on an 18-item expanded page:
+    # current = 17 (row 3 col 2), target = 14 (row 2 col 4) -> U, R, R, Enter.
+    items = SAMPLE_CANDIDATES[:18]
+    service, _ = make_service_with_candidates(18)
     seq = 1
     send_key(service, VK_DOWN, seq)
     seq += 1
-    # Row 4 left (4) -> row 4 right (9) -> Right to page 1 clamps to index 1.
-    for key in (VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT, VK_RIGHT):
-        reply = send_key(service, key, seq)
+    send_key(service, VK_RIGHT, seq)  # expand to 18 items (4x5)
+    seq += 1
+    assert service.candidate_expanded is True
+    assert len(service.candidateList) == 18
+    for key in (VK_DOWN, VK_DOWN, VK_DOWN, VK_RIGHT, VK_RIGHT):
+        send_key(service, key, seq)
         seq += 1
-    assert service.candidate_page == 1
-    assert service.candidateCursor == 1
-    assert reply["setSelKeys"] == "12"
-    assert reply["customizeUI"]["candPerRow"] == 1
-    assert reply["candidateList"] == items[10:12]
-    assert reply["candidateCursor"] == 1
-    assert service.compositionString == items[11]
-    last_show = [e[1] for e in mirror.events if e[0] == "show"][-1]
-    assert last_show == (items[10:12], 1)
-
-    # Returning to page 0 restores candPerRow=2.
-    reply = send_key(service, VK_LEFT, seq)
-    seq += 1
-    assert service.candidate_page == 0
-    assert service.candidateCursor == 6  # row 1 right column
-    assert reply["customizeUI"]["candPerRow"] == 2
-    assert reply["setSelKeys"] == "1627384950"
-    assert reply["candidateCursor"] == 3
-
-    # With digit selection on page 1: key '2' picks items[11].
-    send_key(service, VK_NEXT, seq)
-    seq += 1
-    reply = send_key(service, ord("2"), seq, char_code=ord("2"))
+    assert service.candidateCursor == 17
+    # Click path from 17 to 14: dy=-1, dx=+2 -> VK_UP, VK_RIGHT, VK_RIGHT, VK_RETURN.
+    for key in (VK_UP, VK_RIGHT, VK_RIGHT):
+        send_key(service, key, seq)
+        seq += 1
+    assert service.candidateCursor == 14
+    reply = send_key(service, VK_RETURN, seq)
     assert reply["showCandidates"] is False
-    assert service.compositionString == items[11]
+    assert service.compositionString == items[14]
+
+
+def check_out_of_order_literal_digits() -> None:
+    # ㄋˇㄚ -> 那 (8=ㄚ passes through literal-only reading_open menu)
+    s = FastBopomofoTextService(DummyClient())
+    s.handleRequest({"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False})
+    send_char(s, "s", 1)  # ㄋ
+    r = send_char(s, "3", 2)  # ˇ -> literal-only menu ['ㄋˇ']
+    assert r["showCandidates"] is True
+    assert r["candidateList"] == ["ㄋˇ"]
+    r = send_char(s, "8", 3)  # ㄚ -> completes ㄋㄚˇ
+    assert s.session.preedit == ""
+    assert s.compositionString == "那", r
+    assert r["showCandidates"] is False
+
+    # ㄋˇˋ -> ㄋˋ (4=ˋ replaces tone)
+    s2 = FastBopomofoTextService(DummyClient())
+    s2.handleRequest({"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False})
+    send_char(s2, "s", 1)
+    send_char(s2, "3", 2)
+    r = send_char(s2, "4", 3)
+    assert s2.session.preedit == "ㄋˋ"
+    assert r["candidateList"] == ["ㄋˋ"]
+
+    # ㄋˇ + main-keyboard '1' selects displayed item 1 ('ㄋˇ'), matching ㄢ˙ + 1.
+    s3 = FastBopomofoTextService(DummyClient())
+    s3.handleRequest({"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False})
+    send_char(s3, "s", 1)
+    send_char(s3, "3", 2)
+    r = send_char(s3, "1", 3)
+    assert r.get("commitString") == "ㄋˇ", r
+    assert s3.session.preedit == ""
+
+    # ㄋˇ + Space still commits literal 'ㄋˇ'.
+    s4 = FastBopomofoTextService(DummyClient())
+    s4.handleRequest({"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False})
+    send_char(s4, "s", 1)
+    send_char(s4, "3", 2)
+    r = send_key(s4, VK_SPACE, 3, char_code=ord(" "))
+    assert r.get("commitString") == "ㄋˇ", r
+
+    # ㄋˇ + numpad 8 stays on candidate selection (never maps to ㄚ).
+    s5 = FastBopomofoTextService(DummyClient())
+    s5.handleRequest({"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False})
+    send_char(s5, "s", 1)
+    send_char(s5, "3", 2)
+    r = send_key(s5, VK_NUMPAD0 + 8, 3, char_code=ord("8"))
+    assert s5.session.preedit == "ㄋˇ"
+    assert s5.showCandidates is True
+    assert r.get("showCandidates") is not False, r
+
+    # ㄋˇ + numpad 1 selects displayed item 1 ('ㄋˇ').
+    r = send_key(s5, VK_NUMPAD0 + 1, 4, char_code=ord("1"))
+    assert r.get("commitString") == "ㄋˇ", r
 
 
 def check_closed_menu_left_right_and_beacon() -> None:
@@ -336,8 +419,10 @@ def main() -> None:
         os.environ["APPDATA"] = tmp
         try:
             check_native_layout_math()
-            check_full_and_short_page_navigation()
-            check_short_page_clamping_and_single_column()
+            check_compact_expand_and_reopen()
+            check_short_compact_and_numpad()
+            check_partial_row_helper_click_path()
+            check_out_of_order_literal_digits()
             check_closed_menu_left_right_and_beacon()
         finally:
             if old_appdata is None:

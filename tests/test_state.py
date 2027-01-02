@@ -54,6 +54,33 @@ class BopomofoEditorTests(unittest.TestCase):
         editor.backspace()
         self.assertEqual("ㄩㄝˋ", editor.preedit)
 
+    def test_out_of_order_tone_allows_completing_rime_or_medial(self) -> None:
+        editor = BopomofoEditor()
+        for symbol in "ㄋˇㄚ":
+            event = editor.input_symbol(symbol)
+            self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋㄚˇ", editor.preedit)
+        self.assertEqual(["initial", "tone", "rime"], editor.edit_order)
+        editor.backspace()
+        self.assertEqual("ㄋˇ", editor.preedit)
+        editor.backspace()
+        self.assertEqual("ㄋ", editor.preedit)
+
+        editor.clear()
+        for symbol in "ㄋˇㄧ":
+            event = editor.input_symbol(symbol)
+            self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋㄧˇ", editor.preedit)
+        self.assertEqual(["initial", "tone", "medial"], editor.edit_order)
+
+    def test_out_of_order_tone_allows_tone_replacement(self) -> None:
+        editor = BopomofoEditor()
+        for symbol in "ㄋˇˋ":
+            event = editor.input_symbol(symbol)
+            self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋˋ", editor.preedit)
+        self.assertEqual(["initial", "tone"], editor.edit_order)
+
 
 if __name__ == "__main__":
     unittest.main()

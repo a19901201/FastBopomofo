@@ -318,7 +318,15 @@ jobs:
             "獨立版個人資料位於 ``%APPDATA%\FastBopomofo``；不會自動搬移或刪除早期 0.9.0 及其他輸入法的既有資料。"
             "``SHA256SUMS.txt`` 可用來核對檔案。使用說明見 [README](https://github.com/${{ github.repository }}#readme)。"
           ) | Set-Content -Path release-notes.md -Encoding utf8NoBOM
-          if ($ver -eq '1.3.0') {
+          if ($ver -eq '1.4.0') {
+            @(
+              ''
+              '## 本版更新'
+              '- 聲調按早了也能補韻母，例如「ㄋˇㄚ」會組成「ㄋㄚˇ」，不用退格。'
+              '- 候選窗先顯示兩排各五字。有更多候選時按 → 展開至最多 25 字，用方向鍵選字、Enter 確認。'
+              '- 主鍵盤與開啟 Num Lock 的數字小鍵盤都能用 1–0 選取當頁前十字。'
+            ) | Add-Content -Path release-notes.md -Encoding utf8NoBOM
+          } elseif ($ver -eq '1.3.0') {
             @(
               ''
               '## 本版更新'
