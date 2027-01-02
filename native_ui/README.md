@@ -6,7 +6,7 @@ FastBopomofo (極速注音). The helper is opt-in. By default PIME renders candi
 ## Architecture
 
 - **`helper/` — out-of-process candidate window.** A standalone executable
-  (`FastBopomofoCandidateUI.exe`) that draws the vertical-first candidate grid
+  (`FastBopomofoCandidateUI.exe`) that draws the row-major candidate grid
   in its own process and never loads into another application. Every process,
   games included, keeps only PIME's original signed `PIMETextService.dll`.
 - Window class: `FastBopomofoCandidateWindow`

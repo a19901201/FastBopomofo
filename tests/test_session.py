@@ -12,6 +12,12 @@ class FakeProvider:
         "ㄒㄧㄣˋ": ["信", "釁", "芯"],
         "ㄒㄩㄝˋ": ["血", "雪"],
         "ㄑㄩㄝˋ": ["卻", "確", "雀"],
+        "ㄋˇ": ["ㄋˇ"],
+        "ㄋˋ": ["ㄋˋ"],
+        "ㄋㄚˇ": ["那", "ㄋㄚˇ", "哪"],
+        "ㄋㄧˇ": ["你", "ㄋㄧˇ", "尼"],
+        "ㄓˇ": ["只", "ㄓˇ", "指"],
+        "ㄐㄚˊ": ["ㄐㄚˊ"],
     }
 
     def candidates(self, reading):
@@ -166,6 +172,52 @@ class CandidateSessionTests(unittest.TestCase):
 
             self.assertEqual([], pins.phrases_for("reading"))
             self.assertEqual(1, len(list(path.parent.glob("pins.corrupt-*.json"))))
+
+    def test_literal_initial_and_tone_allows_completing_syllable(self) -> None:
+        session = CandidateSession(FakeProvider())
+        self.assertEqual(EventKind.UPDATED, session.input_symbol("ㄋ").kind)
+        self.assertEqual(EventKind.UPDATED, session.input_symbol("ˇ").kind)
+        self.assertEqual("ㄋˇ", session.preedit)
+        self.assertEqual(["ㄋˇ"], session.candidates)
+        self.assertFalse(session.prefix_has_candidates("ㄋˇ"))
+        self.assertTrue(session.prefix_has_candidates("ㄋㄚˇ"))
+        self.assertFalse(session.prefix_has_candidates("ㄐㄚˊ"))
+
+        event = session.input_symbol("ㄚ")
+        self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋㄚˇ", session.preedit)
+        self.assertEqual(["那", "ㄋㄚˇ", "哪"], session.candidates)
+
+        session.backspace()
+        self.assertEqual("ㄋˇ", session.preedit)
+        self.assertEqual(["ㄋˇ"], session.candidates)
+
+        event = session.input_symbol("ㄧ")
+        self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋㄧˇ", session.preedit)
+        self.assertEqual(["你", "ㄋㄧˇ", "尼"], session.candidates)
+
+    def test_literal_initial_and_tone_supports_tone_replace_and_backspace(self) -> None:
+        session = CandidateSession(FakeProvider())
+        for symbol in "ㄋˇ":
+            session.input_symbol(symbol)
+        event = session.input_symbol("ˋ")
+        self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋˋ", session.preedit)
+        self.assertEqual(["ㄋˋ"], session.candidates)
+
+        event = session.backspace()
+        self.assertEqual(EventKind.UPDATED, event.kind)
+        self.assertEqual("ㄋ", session.preedit)
+        self.assertEqual([], session.candidates)
+
+    def test_valid_standalone_initial_and_tone_keeps_han_candidates(self) -> None:
+        session = CandidateSession(FakeProvider())
+        for symbol in "ㄓˇ":
+            self.assertEqual(EventKind.UPDATED, session.input_symbol(symbol).kind)
+        self.assertEqual("ㄓˇ", session.preedit)
+        self.assertEqual(["只", "ㄓˇ", "指"], session.candidates)
+        self.assertTrue(session.prefix_has_candidates("ㄓˇ"))
 
 
 if __name__ == "__main__":

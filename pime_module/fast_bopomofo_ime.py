@@ -115,12 +115,13 @@ CTRL_PUNCTUATION = {
     (VK_OEM_RBRACKET, True): "』",
 }
 CANDIDATE_PAGE_SIZE = 10
+EXPANDED_CANDIDATE_PAGE_SIZE = 25
 MAX_PHRASE_CHOICES = 12
-CANDIDATES_PER_ROW = 2
+CANDIDATES_PER_ROW = 5
 CANDIDATE_SELECTION_LABELS = "1234567890"
-# PIME's libIME2 CandidateWindow paints items row-major, so a ten-item
-# vertical-first page (1-5 left, 6-0 right) is interleaved across rows.
-NATIVE_CANDIDATE_SELECTION_LABELS = "1627384950"
+# Both native libIME2 and the out-of-process helper paint row-major with
+# five candidates per row, so wire order and labels match logical order.
+NATIVE_CANDIDATE_SELECTION_LABELS = CANDIDATE_SELECTION_LABELS
 NUMPAD_TEXT = {
     **{key_code: str(key_code - 0x60) for key_code in range(0x60, 0x6A)},
     0x6A: "*",  # VK_MULTIPLY
@@ -225,6 +226,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         self._reading_detached = False
         self.reading_open = False
         self.candidate_page = 0
+        self.candidate_expanded = False
         self.candidate_choices: list[CandidateChoice] = []
         self.candidate_ui = candidate_ui_client()
 
@@ -281,51 +283,25 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
     def _native_candidate_layout(
         candidates: list[str], cursor: int = 0
     ) -> tuple[list[str], str, int, int]:
-        """Project a vertical-first logical page onto PIME's row-major grid.
+        """Project a row-major logical page onto PIME's row-major grid.
 
-        ``libIME2`` paints candidates left-to-right across each row, while both
-        Microsoft Bopomofo and the out-of-process helper fill the first column
-        top-to-bottom (1-5) and then the second column (6-0). Keeping logical
-        order inside ``self.candidateList`` preserves helper parity, ranking,
-        previews, Enter and digit selection; only the native wire payload is
-        reordered.
+        Both native PIME (``libIME2``) and the out-of-process helper paint
+        items left-to-right across rows of ``CANDIDATES_PER_ROW`` (5) items,
+        including short pages with fewer than ten items. Only the first ten
+        positions carry numeric selection labels (``1``-``9``, ``0``); expanded
+        cells past index 9 have no digit shortcut so keys never mis-select.
         """
         count = len(candidates)
         if count <= 0:
             return [], "", 0, CANDIDATES_PER_ROW
         clamped_cursor = max(0, min(count - 1, cursor))
-        column_height = CANDIDATE_PAGE_SIZE // CANDIDATES_PER_ROW
-        if count <= column_height:
-            return (
-                list(candidates),
-                CANDIDATE_SELECTION_LABELS[:count],
-                clamped_cursor,
-                1,
-            )
-
-        wire_candidates: list[str] = []
-        wire_sel_keys: list[str] = []
-        for row in range(column_height):
-            wire_candidates.append(candidates[row])
-            wire_sel_keys.append(CANDIDATE_SELECTION_LABELS[row])
-            right_index = row + column_height
-            if right_index < count:
-                wire_candidates.append(candidates[right_index])
-                wire_sel_keys.append(CANDIDATE_SELECTION_LABELS[right_index])
-            elif row < column_height - 1:
-                # libIME2 has no sparse-column skip when painting row-major; a
-                # blank slot keeps the remaining left-column items aligned.
-                wire_candidates.append("")
-                wire_sel_keys.append(" ")
-
-        wire_cursor = (
-            (clamped_cursor % column_height) * CANDIDATES_PER_ROW
-            + (clamped_cursor // column_height)
-        )
+        labels = CANDIDATE_SELECTION_LABELS[
+            : min(count, len(CANDIDATE_SELECTION_LABELS))
+        ]
         return (
-            wire_candidates,
-            "".join(wire_sel_keys),
-            wire_cursor,
+            list(candidates),
+            labels,
+            clamped_cursor,
             CANDIDATES_PER_ROW,
         )
 
@@ -408,12 +384,10 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         # deliberately close their input context; forcing it open here can
         # create an open/close feedback loop with the application.
         self._reset_internal_chinese_mode()
-        # Each page exposes up to ten numeric selection keys. Logical state
-        # and the out-of-process helper fill two columns from top to bottom
-        # (1-5 left, 6-0 right). Because PIME's native libIME2 window paints
-        # row-major, advertise the interleaved full-page key order here;
-        # handleRequest also adapts each visible page (including short last
-        # pages) so rendered labels and candidates stay aligned.
+        # Match row-major five-per-row order across both PIME's native window
+        # and the out-of-process helper. Only positions 0-9 carry numeric
+        # selection keys (1-9, 0); handleRequest adapts each visible page so
+        # labels and candidates stay aligned on short and expanded pages alike.
         # Connect before the user can compose anything. Beacon mode needs a
         # live connection, so without this the first candidate page of every
         # session is drawn by PIME's own window instead.
@@ -650,10 +624,6 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             self.focus_index = -1 if keyEvent.keyCode == VK_HOME else len(self.segments) - 1
             self._render_buffer()
             return True
-        numpad_text = self._numpad_text(keyEvent)
-        if numpad_text is not None:
-            self._emit_direct_text(numpad_text)
-            return True
         if self._accepts_completion(keyEvent):
             self._accept_completion()
             return True
@@ -666,8 +636,17 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return True
 
         candidate_number = self._candidate_number(keyEvent)
-        if self.showCandidates and candidate_number is not None:
+        if (
+            self.showCandidates
+            and candidate_number is not None
+            and not self._literal_reading_takes_digit(keyEvent, candidate_number)
+        ):
             self._choose_highlighted_candidate(candidate_number)
+            return True
+
+        numpad_text = self._numpad_text(keyEvent)
+        if numpad_text is not None:
+            self._emit_direct_text(numpad_text)
             return True
 
         english_letter = self._temporary_english_letter(keyEvent)
@@ -692,6 +671,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             if not candidates:
                 return False
             self.candidate_page = 0
+            self.candidate_expanded = False
             visible = self._visible_candidates(candidates)
             self.setCandidateList(visible)
             self.setCandidateCursor(min(selected, len(visible) - 1))
@@ -970,10 +950,17 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             self._reset_internal_chinese_mode()
 
     def _candidate_number(self, keyEvent) -> int | None:
-        # The right-hand numeric keypad is text input, never a candidate key.
         # Shift+number is ASCII punctuation (e.g. Shift+1 -> !), not selection
         # in the conversion candidate window.
-        if self._shift_held(keyEvent) or keyEvent.keyCode in NUMPAD_TEXT:
+        if self._shift_held(keyEvent):
+            return None
+        # Numpad 1-0 select candidates when the menu is open; operators keep
+        # emitting text through _numpad_text.
+        if 0x61 <= keyEvent.keyCode <= 0x69:
+            return keyEvent.keyCode - 0x61
+        if keyEvent.keyCode == 0x60:
+            return 9
+        if keyEvent.keyCode in NUMPAD_TEXT:
             return None
         if 0x31 <= keyEvent.keyCode <= 0x39:
             return keyEvent.keyCode - 0x31
@@ -984,6 +971,30 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         if keyEvent.charCode == ord("0"):
             return 9
         return None
+
+    def _literal_reading_takes_digit(self, keyEvent, candidate_number: int) -> bool:
+        """Let main-keyboard digits continue an incomplete literal reading.
+
+        After typing an out-of-order initial+tone such as ``ㄋˇ``, the engine
+        reports only the literal Zhuyin and opens the candidate menu. Digit
+        keys with no matching candidate index route back to the Bopomofo
+        keymap so ``ㄋˇㄚ`` completes to ``ㄋㄚˇ`` instead of beeping. Key 1
+        stays active when item 1 is present so explicit literal selection
+        (for example ``ㄢ˙`` + 1) matches the displayed ``1`` label. Numpad
+        digits never map to Bopomofo and always select.
+        """
+        if not (self.reading_open and self.session.candidates):
+            return False
+        if keyEvent.keyCode in NUMPAD_TEXT:
+            return False
+        if not all(
+            self._is_literal_bopomofo(candidate)
+            for candidate in self.session.candidates
+        ):
+            return False
+        if symbol_for_event(keyEvent.keyCode, keyEvent.charCode) is None:
+            return False
+        return candidate_number >= len(self.session.candidates)
 
     @staticmethod
     def _numpad_text(keyEvent) -> str | None:
@@ -1341,27 +1352,34 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             choices.insert(3, literal_choice)
         return choices[: self.session.max_candidates]
 
+    def _candidate_page_size(self) -> int:
+        return (
+            EXPANDED_CANDIDATE_PAGE_SIZE
+            if self.candidate_expanded
+            else CANDIDATE_PAGE_SIZE
+        )
+
     def _visible_candidates(self, candidates: list[str]) -> list[str]:
-        start = self.candidate_page * CANDIDATE_PAGE_SIZE
-        return candidates[start : start + CANDIDATE_PAGE_SIZE]
+        page_size = self._candidate_page_size()
+        start = self.candidate_page * page_size
+        return candidates[start : start + page_size]
 
     def _absolute_candidate_index(self, page_index: int) -> int:
-        return self.candidate_page * CANDIDATE_PAGE_SIZE + page_index
+        return self.candidate_page * self._candidate_page_size() + page_index
 
     @staticmethod
     def _is_literal_bopomofo(text: str) -> bool:
         return bool(text) and all(character in BOPOMOFO_TEXT for character in text)
 
     def _navigate_candidate_menu(self, key_code: int) -> None:
-        """Navigate a ten-item, two-column vertical-first page.
+        """Navigate a row-major five-per-row page with compact-to-expanded view.
 
-        Logical indices 0-4 sit down the left column (labels 1-5) and 5-9 sit
-        down the right column (labels 6-0), matching Microsoft Bopomofo and the
-        out-of-process helper; ``handleRequest`` transposes the native PIME
-        payload to match that geometry. Right/Left hop between the columns of
-        the same row and turn the page only from the outer column, keeping the
-        row (clamped on a short last page). Down/Up step vertically down or up
-        each column and roll across columns and pages. PageDown/PageUp always
+        The menu opens showing two horizontal rows of five items (1-5 on row 0,
+        6-0 on row 1). Pressing Right once while more than ten candidates exist
+        expands the page to 5x5 (25 items) without jumping away from the
+        highlighted item. Once expanded (or when ten or fewer items exist),
+        arrow keys move strictly along rows and columns to match both native
+        PIME and the out-of-process helper's click synthesis. PageDown/PageUp
         turn pages and land on the first cell.
         """
         candidates, _ = self._candidate_target()
@@ -1369,30 +1387,35 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             return
         visible = self._visible_candidates(candidates)
         cursor = max(0, min(self.candidateCursor or 0, len(visible) - 1))
-        column_height = CANDIDATE_PAGE_SIZE // CANDIDATES_PER_ROW
-
-        last_page = max(0, (len(candidates) - 1) // CANDIDATE_PAGE_SIZE)
+        cols = CANDIDATES_PER_ROW
+        page_size = self._candidate_page_size()
+        last_page = max(0, (len(candidates) - 1) // page_size)
+        row, col = divmod(cursor, cols)
         target = cursor
+
         if key_code == VK_RIGHT:
-            if cursor < column_height and cursor + column_height < len(visible):
-                # Same row, right column: 1 hops to 6 instead of paging.
-                target = cursor + column_height
+            if not self.candidate_expanded and len(candidates) > CANDIDATE_PAGE_SIZE:
+                absolute = self._absolute_candidate_index(cursor)
+                self.candidate_expanded = True
+                expanded_size = self._candidate_page_size()
+                self.candidate_page = absolute // expanded_size
+                visible = self._visible_candidates(candidates)
+                target = min(absolute % expanded_size, len(visible) - 1)
+                self.setCandidateList(visible)
+            elif col + 1 < cols and cursor + 1 < len(visible):
+                target = cursor + 1
             elif self.candidate_page < last_page:
                 self.candidate_page += 1
                 visible = self._visible_candidates(candidates)
-                # Landing from the right column keeps the row on the new page.
-                row = cursor - column_height if cursor >= column_height else cursor
-                target = min(row, len(visible) - 1)
+                target = min(row * cols, len(visible) - 1)
                 self.setCandidateList(visible)
         elif key_code == VK_LEFT:
-            if cursor >= column_height:
-                target = cursor - column_height
+            if col > 0:
+                target = cursor - 1
             elif self.candidate_page > 0:
                 self.candidate_page -= 1
                 visible = self._visible_candidates(candidates)
-                # Pages before the last are always full, so the same row of
-                # the right column exists.
-                target = cursor + column_height
+                target = min(row * cols + (cols - 1), len(visible) - 1)
                 self.setCandidateList(visible)
         elif key_code == VK_NEXT:
             if self.candidate_page < last_page:
@@ -1407,20 +1430,21 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
                 target = 0
                 self.setCandidateList(visible)
         elif key_code == VK_DOWN:
-            if cursor + 1 < len(visible):
-                target = cursor + 1
+            if cursor + cols < len(visible):
+                target = cursor + cols
             elif self.candidate_page < last_page:
                 self.candidate_page += 1
                 visible = self._visible_candidates(candidates)
-                target = 0
+                target = min(col, len(visible) - 1)
                 self.setCandidateList(visible)
         elif key_code == VK_UP:
-            if cursor > 0:
-                target = cursor - 1
+            if row > 0:
+                target = cursor - cols
             elif self.candidate_page > 0:
                 self.candidate_page -= 1
                 visible = self._visible_candidates(candidates)
-                target = len(visible) - 1
+                last_row = (len(visible) - 1) // cols
+                target = min(last_row * cols + col, len(visible) - 1)
                 self.setCandidateList(visible)
         self.setCandidateCursor(max(0, min(len(visible) - 1, target)))
         self._render_buffer(keep_candidates=True)
@@ -1515,6 +1539,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
                 if offset != index
             ]
         self.candidate_page = 0
+        self.candidate_expanded = False
         self.setCandidateCursor(0)
         self._render_buffer(keep_candidates=True)
         self.showMessage("已固定為這組注音的第一候選", 2)
@@ -1529,6 +1554,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             if self._is_literal_bopomofo(self.session.candidates[0]):
                 self.reading_open = True
                 self.candidate_page = 0
+                self.candidate_expanded = False
                 self.setCandidateList(
                     self._visible_candidates(self.session.candidates)
                 )
@@ -1754,6 +1780,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
             self.setShowCandidates(True)
         else:
             self.candidate_page = 0
+            self.candidate_expanded = False
             self.candidate_choices = []
             self.setCandidateList([])
             self.setShowCandidates(False)
@@ -1833,6 +1860,7 @@ class FastBopomofoTextService(PhraseRankingMixin, CompletionMixin, TextService):
         self.replacement_index = None
         self.reading_open = False
         self.candidate_page = 0
+        self.candidate_expanded = False
         self.candidate_choices = []
         self.completion_dismissed = None
         self.setCandidateList([])

@@ -1,7 +1,7 @@
 // FastBopomofo out-of-process candidate window.
 //
 // This executable never loads into another application. It draws the
-// Japanese-inspired vertical-first candidate grid in its own process and
+// row-major candidate grid in its own process and
 // anchors itself to the position PIME's signed in-process DLL already computed
 // from TSF, so no unsigned code has to enter a game or any other host process.
 // Candidate content arrives over the named pipe fed by the Python layer; when
@@ -34,6 +34,7 @@ using FastBopomofo::CandidateRenderer;
 const wchar_t kWindowClass[] = L"FastBopomofoCandidateWindow";
 const wchar_t kBeaconClass[] = L"LibImeWindow";
 const wchar_t kSelectionKeys[] = L"1234567890";
+constexpr int kCandidateColumns = 5;
 const wchar_t kPipeName[] = L"\\\\.\\pipe\\FastBopomofo.CandidateUI";
 
 // Every application that accepts text gets its own text-service instance, so
@@ -328,8 +329,35 @@ void selectCandidateByClick(AppState& state, POINT point) {
         return;
     }
     int index = state.renderer.hitTest(point);
-    if (index < 0 || index > 9)
+    if (index < 0)
         return;
+
+    if (index >= 10) {
+        // Expanded cells have no digit shortcut. Move through the fuller row
+        // first so the path never crosses an empty cell in the last row.
+        int current = state.renderer.selection();
+        if (current < 0 || static_cast<size_t>(current) >= state.renderer.count())
+            return;
+        std::vector<INPUT> keys;
+        auto press = [&keys](WORD vk) {
+            INPUT key = {};
+            key.type = INPUT_KEYBOARD;
+            key.ki.wVk = vk;
+            if (vk != VK_RETURN) key.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+            keys.push_back(key);
+            key.ki.dwFlags |= KEYEVENTF_KEYUP;
+            keys.push_back(key);
+        };
+        int dy = index / kCandidateColumns - current / kCandidateColumns;
+        int dx = index % kCandidateColumns - current % kCandidateColumns;
+        for (int i = dy; i < 0; ++i) press(VK_UP);
+        for (int i = dx; i < 0; ++i) press(VK_LEFT);
+        for (int i = 0; i < dx; ++i) press(VK_RIGHT);
+        for (int i = 0; i < dy; ++i) press(VK_DOWN);
+        press(VK_RETURN);
+        ::SendInput(static_cast<UINT>(keys.size()), keys.data(), sizeof(INPUT));
+        return;
+    }
 
     WORD key = index == 9 ? 0x30 : static_cast<WORD>(0x31 + index);
     INPUT strokes[2] = {};
@@ -538,7 +566,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
     rebuildFont(g_state);
     g_state.renderer.setCandidates(candidates, kSelectionKeys);
-    g_state.renderer.setCandPerRow(2);
+    g_state.renderer.setCandPerRow(kCandidateColumns);
     g_state.renderer.setSelection(0);
 
     if (!g_state.demoMode) {
