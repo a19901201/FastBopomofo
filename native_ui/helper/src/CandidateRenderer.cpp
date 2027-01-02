@@ -63,15 +63,6 @@ void candidateGrid(int itemCount, int maxColumns, int& rows, int& columns) {
         return;
     }
 
-    // Always use the vertical-first page for up to ten candidates: left column
-    // 1-5 top-to-bottom, right column 6-0. Do not fall back to a row-major
-    // "N per row" layout even if candPerRow is wrong.
-    if (itemCount <= 10) {
-        rows = std::min(5, itemCount);
-        columns = (itemCount + rows - 1) / rows;
-        return;
-    }
-
     columns = std::min(std::max(1, maxColumns), itemCount);
     rows = (itemCount + columns - 1) / columns;
 }
@@ -80,7 +71,7 @@ CandidateRenderer::CandidateRenderer():
     hintMode_(false),
     selection_(0),
     hover_(-1),
-    candPerRow_(2),
+    candPerRow_(5),
     useCursor_(true),
     dpi_(96),
     selKeyWidth_(0),
@@ -247,8 +238,8 @@ void CandidateRenderer::itemRect(int index, RECT& rect) const {
     int columnCount = 0;
     candidateGrid(static_cast<int>(items_.size()), candPerRow_, rowCount, columnCount);
 
-    int row = rowCount > 0 ? index % rowCount : 0;
-    int col = rowCount > 0 ? index / rowCount : 0;
+    int row = columnCount > 0 ? index / columnCount : 0;
+    int col = columnCount > 0 ? index % columnCount : 0;
     rect.left = margin_ + col * (selKeyWidth_ + textWidth_ + colSpacing_);
     rect.top = margin_ + row * (itemHeight_ + rowSpacing_);
     rect.right = rect.left + (selKeyWidth_ + textWidth_);

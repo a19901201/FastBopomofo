@@ -470,17 +470,15 @@ def main() -> None:
             os.path.join(appdata, "menu-section-phrases.json")
         )
 
-        # Match Microsoft Bopomofo's vertical-first grid: 1-5 in the left
-        # column, 6-0 in the right column, and no letter selectors. PIME's
-        # libIME2 window paints row-major, so setSelKeys advertises the
-        # interleaved full-page order.
+        # Match unified row-major five-per-row layout across both native PIME
+        # and the out-of-process helper (1-5 row 0, 6-0 row 1, no letters).
         activation_reply = service.handleRequest(
             {"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False}
         )
         assert "openKeyboard" not in activation_reply
         assert not service.keyboardOpen
-        assert activation_reply["setSelKeys"] == "1627384950"
-        assert activation_reply["customizeUI"]["candPerRow"] == 2
+        assert activation_reply["setSelKeys"] == "1234567890"
+        assert activation_reply["customizeUI"]["candPerRow"] == 5
         assert activation_reply["customizeUI"]["candFontSize"] == 16
 
         # ㄋㄧˇ -> 你 remains inside the composition instead of being sent
@@ -1342,8 +1340,9 @@ def main() -> None:
         assert ctrl_reply["commitString"] == "？"
         assert partial_ctrl_service.session.preedit == ""
 
-        # Numpad is always numeric text in Chinese mode. It cannot produce a
-        # Bopomofo symbol or select candidate 1, and replaces a partial sound.
+        # Numpad digits emit numeric text when the candidate menu is closed
+        # (replacing a partial sound), and select candidates 1-0 when the menu
+        # is open.
         numpad_service = FastBopomofoTextService(DummyClient())
         press(numpad_service, "a", sequence)  # incomplete ㄇ
         numpad_reply = numpad_key(numpad_service, 7, sequence + 1)
@@ -1354,9 +1353,11 @@ def main() -> None:
         numpad_composition = FastBopomofoTextService(DummyClient())
         sequence = type_readings(numpad_composition, ["ㄗˋ"], sequence)
         special_key(numpad_composition, 0x28, sequence)  # candidate menu
+        first_choice = numpad_composition.candidate_choices[0].text
         numpad_reply = numpad_key(numpad_composition, 1, sequence + 1)
         sequence += 2
-        assert numpad_reply["commitString"] == "字1"
+        assert numpad_reply["showCandidates"] is False
+        assert numpad_composition.compositionString == first_choice
 
         # CORE CONTRACT: the physical NumPad decimal key is direct text just
         # like NumPad 0-9. It must never fall through to the Bopomofo keymap,
@@ -1458,6 +1459,33 @@ def main() -> None:
         initial_menu = press(initial_literal, " ", sequence + 1)
         assert initial_menu["commitString"] == "ㄉ", initial_menu
         assert not initial_menu["showCandidates"], initial_menu
+
+        # Out-of-order initial+tone opens a literal-only menu (e.g. ㄋˇ).
+        # Main-keyboard digits with no matching candidate index (such as 8=ㄚ
+        # or 4=ˋ) must continue the reading instead of beeping; key 1 selects
+        # displayed literal item 1, and Space still commits the literal.
+        out_of_order = FastBopomofoTextService(DummyClient())
+        press(out_of_order, "s", sequence + 2)  # ㄋ
+        oot_menu = press(out_of_order, "3", sequence + 3)  # ˇ
+        assert oot_menu["showCandidates"] is True
+        assert oot_menu["candidateList"] == ["ㄋˇ"]
+        oot_done = press(out_of_order, "8", sequence + 4)  # ㄚ -> ㄋㄚˇ
+        assert oot_done["showCandidates"] is False
+        assert out_of_order.compositionString == "那", oot_done
+
+        out_of_order_tone = FastBopomofoTextService(DummyClient())
+        press(out_of_order_tone, "s", sequence + 5)  # ㄋ
+        press(out_of_order_tone, "3", sequence + 6)  # ˇ
+        oot_tone_reply = press(out_of_order_tone, "4", sequence + 7)  # ˋ
+        assert out_of_order_tone.session.preedit == "ㄋˋ"
+        assert oot_tone_reply["candidateList"] == ["ㄋˋ"]
+
+        out_of_order_space = FastBopomofoTextService(DummyClient())
+        press(out_of_order_space, "s", sequence + 8)  # ㄋ
+        press(out_of_order_space, "3", sequence + 9)  # ˇ
+        oot_space_reply = press(out_of_order_space, " ", sequence + 10)
+        assert oot_space_reply.get("commitString") == "ㄋˇ", oot_space_reply
+        sequence += 11
 
         rime_literal = FastBopomofoTextService(DummyClient())
         press(rime_literal, "k", sequence + 3)  # ㄜ
@@ -1718,84 +1746,81 @@ def main() -> None:
         assert toggle_reply["compositionString"] == ""
         assert toggle_ordering_service.english_mode
 
-        # The first page contains ten candidates in two vertical-first columns.
-        # Logical state stays vertical-first for the helper, while the native
-        # PIME wire payload is transposed to row-major (1/6, 2/7, ..., 5/0).
-        # Right hops across columns of the same row and turns pages from the
-        # right column; Down walks down column 1, then column 2, then flips.
+        # The first page contains ten candidates in two row-major rows of five
+        # (1-5 on row 0, 6-0 on row 1). Pressing Right once expands to the
+        # larger 5x5 grid (up to 25 items per page); arrow keys then move
+        # strictly along rows and columns, and reopening resets to 2x5.
         expanded_service = FastBopomofoTextService(DummyClient())
         press(expanded_service, "g", sequence)  # ㄕ
         press(expanded_service, "4", sequence + 1)  # ˋ
-        assert len(expanded_service.segments[0].candidates) > 10
+        total_shi = len(expanded_service.segments[0].candidates)
+        assert total_shi > 10
         open_reply = special_key(
             expanded_service, 0x28, sequence + 2
-        )  # open first page
+        )  # open compact 2x5 page
         assert open_reply["showCandidates"] is True
+        assert expanded_service.candidate_expanded is False
         assert len(expanded_service.candidateList) == 10
         first_page = list(expanded_service.candidateList)
-        expected_wire = [
-            first_page[0], first_page[5],
-            first_page[1], first_page[6],
-            first_page[2], first_page[7],
-            first_page[3], first_page[8],
-            first_page[4], first_page[9],
-        ]
-        assert open_reply["candidateList"] == expected_wire
-        assert open_reply["setSelKeys"] == "1627384950"
-        assert open_reply["customizeUI"]["candPerRow"] == 2
+        assert open_reply["candidateList"] == first_page
+        assert open_reply["setSelKeys"] == "1234567890"
+        assert open_reply["customizeUI"]["candPerRow"] == 5
         assert open_reply["candidateCursor"] == 0
-        # Right from the left column hops to the same row of the right
-        # column (1 to 6), never straight to the next page.
-        column_reply = special_key(expanded_service, 0x27, sequence + 3)
-        assert column_reply["showCandidates"] is True
+        # Right once expands to up to 25 items without jumping off cursor 0.
+        expand_reply = special_key(expanded_service, 0x27, sequence + 3)
+        assert expand_reply["showCandidates"] is True
+        assert expanded_service.candidate_expanded is True
         assert expanded_service.candidate_page == 0
-        assert expanded_service.candidateCursor == 5
-        assert column_reply["candidateCursor"] == 1
-        assert column_reply["candidateList"] == expected_wire
-        assert list(expanded_service.candidateList) == first_page
-        # Right from the right column crosses to the next page, same row.
-        next_page_reply = special_key(expanded_service, 0x27, sequence + 4)
-        assert expanded_service.candidate_page == 1
-        assert expanded_service.candidateList
-        assert expanded_service.candidateList != first_page
         assert expanded_service.candidateCursor == 0
-        assert next_page_reply["candidateCursor"] == 0
-        # Left from the left column returns to the right column of page one.
-        prev_page_reply = special_key(expanded_service, 0x25, sequence + 5)
-        assert expanded_service.candidate_page == 0
-        assert expanded_service.candidateCursor == 5
-        assert prev_page_reply["candidateCursor"] == 1
-        assert prev_page_reply["candidateList"] == expected_wire
-        assert list(expanded_service.candidateList) == first_page
-        # Left inside the page walks back to the left column.
+        assert expand_reply["candidateCursor"] == 0
+        assert len(expanded_service.candidateList) == min(25, total_shi)
+        assert expand_reply["candidateList"][:10] == first_page
+        assert expand_reply["setSelKeys"] == "1234567890"
+        assert expand_reply["customizeUI"]["candPerRow"] == 5
+        # Once expanded, Right/Down/Left/Up move strictly along rows/columns.
+        right_reply = special_key(expanded_service, 0x27, sequence + 4)
+        assert expanded_service.candidateCursor == 1
+        assert right_reply["candidateCursor"] == 1
+        down_reply = special_key(expanded_service, 0x28, sequence + 5)
+        assert expanded_service.candidateCursor == 6
+        assert down_reply["candidateCursor"] == 6
         left_reply = special_key(expanded_service, 0x25, sequence + 6)
-        assert expanded_service.candidate_page == 0
+        assert expanded_service.candidateCursor == 5
+        assert left_reply["candidateCursor"] == 5
+        up_reply = special_key(expanded_service, 0x26, sequence + 7)
         assert expanded_service.candidateCursor == 0
-        assert left_reply["candidateCursor"] == 0
-        # PageDown/PageUp are the dedicated paging keys and land on the
-        # first cell, as in Microsoft Bopomofo.
-        special_key(expanded_service, 0x22, sequence + 7)  # VK_NEXT
+        assert up_reply["candidateCursor"] == 0
+        # Closing and reopening resets back to the compact 2x5 page.
+        special_key(expanded_service, 0x1B, sequence + 8)  # VK_ESCAPE
+        reopen_reply = special_key(expanded_service, 0x28, sequence + 9)
+        assert expanded_service.candidate_expanded is False
+        assert len(reopen_reply["candidateList"]) == 10
+        assert reopen_reply["customizeUI"]["candPerRow"] == 5
+
+        # PageDown/PageUp flip between compact 10-item pages.
+        special_key(expanded_service, 0x22, sequence + 10)  # VK_NEXT
         assert expanded_service.candidate_page == 1
         assert expanded_service.candidateCursor == 0
-        special_key(expanded_service, 0x21, sequence + 8)  # VK_PRIOR
+        assert expanded_service.candidateList != first_page
+        special_key(expanded_service, 0x21, sequence + 11)  # VK_PRIOR
         assert expanded_service.candidate_page == 0
         assert expanded_service.candidateCursor == 0
 
+        # Down on the compact 2x5 page moves down column 0 (0 -> 5), then
+        # turns to page 1 col 0.
         down_page_service = FastBopomofoTextService(DummyClient())
         press(down_page_service, "g", sequence + 5)
         press(down_page_service, "4", sequence + 6)
         special_key(down_page_service, 0x28, sequence + 7)
-        down_wire_cursors = []
-        for offset in range(9):
-            reply = special_key(down_page_service, 0x28, sequence + 8 + offset)
-            down_wire_cursors.append(reply["candidateCursor"])
-        assert down_wire_cursors == [2, 4, 6, 8, 1, 3, 5, 7, 9], down_wire_cursors
-        special_key(down_page_service, 0x28, sequence + 17)
+        reply = special_key(down_page_service, 0x28, sequence + 8)
+        assert reply["candidateCursor"] == 5
+        reply = special_key(down_page_service, 0x28, sequence + 9)
         assert down_page_service.candidate_page == 1
         assert down_page_service.candidateCursor == 0
+        assert reply["candidateCursor"] == 0
 
-        # Key 5 chooses the bottom of the left column and key 6 chooses the top
-        # of the right column. Letters are not candidate selectors.
+        # Key 5 chooses the rightmost item of row 0 and key 6 chooses the
+        # leftmost item of row 1. Letters are not candidate selectors.
         fifth_service = FastBopomofoTextService(DummyClient())
         press(fifth_service, "g", sequence + 13)
         press(fifth_service, "4", sequence + 14)
